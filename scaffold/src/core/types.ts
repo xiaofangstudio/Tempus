@@ -28,6 +28,10 @@ export type RecentItem = {
   lastOpened: string;
 };
 
+export type SegProgress = { route: number; done: number; total: number };
+
+export type DoctorItem = { ok: boolean; label: string; detail: string };
+
 export type RenderProgress = {
   frame: number;
   total: number;
@@ -35,6 +39,14 @@ export type RenderProgress = {
   outPath?: string;
   done: boolean;
   error?: string;
+  /** 并行时每一路的明细（串行时没有） */
+  segments?: SegProgress[];
+  /** 实测帧/秒 */
+  speed?: number;
+  /** 预计剩余秒数 */
+  etaSec?: number;
+  elapsedSec?: number;
+  routes?: number;
 };
 
 export type Mark = { t: number; label: string };

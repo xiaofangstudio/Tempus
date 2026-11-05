@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../core/tauri';
-import type { CompInfo } from '../core/types';
+import { api, listen } from '../core/tauri';
+import type { CompInfo, RenderProgress } from '../core/types';
 import type { ScopeFile } from './AudioScope';
+import { loadSettings } from '../core/settings';
+import { RenderBar } from '../ui/RenderBar';
 import { IconClose, IconFilm, IconMusic, IconLayers, IconPlay } from '../ui/icons';
 
 /* 序列器（多文件合并渲染）：
@@ -35,7 +37,15 @@ export function Sequencer({ comps, projectDir, audioFiles, buildHtml, onClose }:
   const [showTip, setShowTip] = useState(() => {
     try { return localStorage.getItem(TIP_KEY) !== '1'; } catch { return true; }
   });
+  const [progress, setProgress] = useState<RenderProgress | null>(null);
+  const [segNow, setSegNow] = useState('');
   const dragIdx = useRef<number>(-1);
+
+  /* 渲染进度由后端全局聚合，序列器里照样看得见（MCP 触发的渲染也发同一个事件） */
+  useEffect(() => {
+    const un = listen<RenderProgress>('render-progress', (p) => setProgress(p));
+    return () => { un.then((f) => f()).catch(() => {}); };
+  }, []);
 
   /* 合成列表更新后补进序列（不删用户已有的排序） */
   useEffect(() => {
@@ -74,16 +84,21 @@ export function Sequencer({ comps, projectDir, audioFiles, buildHtml, onClose }:
     setBusy(true); setError(''); setDone('');
     const outRoot = projectDir.replace(/[\\/]+$/, '') + '/out';
     const segs: string[] = [];
+    const routes = loadSettings().parallelCount || 4;
     try {
       for (let i = 0; i < enabled.length; i++) {
         const comp = comps.find((c) => c.id === enabled[i].id);
         if (!comp) continue;
+        setSegNow(`第 ${i + 1}/${enabled.length} 段 · ${comp.id}`);
         setStage(`渲染 ${i + 1}/${enabled.length} · ${comp.id}`);
+        setProgress(null);
         const html = await buildHtml(comp.id);
         const seg = `${outRoot}/.seq-${i}.mp4`;
-        await api.renderExport({ html, comp, outPath: seg, crf, projectDir });
+        // 段与段必须按顺序拼接，但每一段内部照样多浏览器并行 —— 长片才撑得住
+        await api.renderExport({ html, comp, outPath: seg, crf, projectDir, parallel: routes, fastFrames: true });
         segs.push(seg);
       }
+      setSegNow('拼接成片');
       setStage('拼接成片');
       const final = `${outRoot}/sequence-${new Date().toISOString().slice(0, 10)}-${Date.now().toString().slice(-5)}.mp4`;
       await api.videoConcat(segs, final, audio || null);
@@ -183,6 +198,12 @@ export function Sequencer({ comps, projectDir, audioFiles, buildHtml, onClose }:
           </div>
         </div>
       </div>
+
+      {progress && (
+        <div className="seq-progress">
+          <RenderBar p={progress} variant="full" fps={fps} note={segNow} />
+        </div>
+      )}
 
       <div className="seq-foot">
         <label className="switch-row">

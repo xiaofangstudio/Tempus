@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { loadSettings, saveSettings, type Settings, type Density, type Theme } from '../core/settings';
 import { api } from '../core/tauri';
+import type { CompInfo, DoctorItem } from '../core/types';
+import { APP_VERSION } from '../core/version';
 import { IconSettings } from '../ui/icons';
 
 /* 偏好设置：编辑器 / 渲染设备与并行 / 界面密度。写入即生效并持久化。 */
@@ -29,11 +31,19 @@ const SHORTCUTS: [string, string][] = [
   ['逐帧', '← / →']
 ];
 
-export function SettingsPanel() {
+type Props = {
+  projectDir: string;
+  /** 当前工程已编译的导出文档；没有就只做环境体检 */
+  getSmokeDoc: () => Promise<{ html: string; comp: CompInfo } | null>;
+};
+
+export function SettingsPanel({ projectDir, getSmokeDoc }: Props) {
   const [s, setS] = useState<Settings>(() => loadSettings());
   const [dev, setDev] = useState<{
     cpu: string; cores: number; memGB: number; gpu: string; os: string; suggestParallel: number;
   } | null>(null);
+  const [doctor, setDoctor] = useState<DoctorItem[] | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
 
   /* 设备信息只查询一次（Rust 侧有缓存） */
   useEffect(() => {
@@ -47,6 +57,20 @@ export function SettingsPanel() {
   const patch = (p: Partial<Settings>): void => {
     const next = saveSettings(p);
     setS(next);
+  };
+
+  const runDoctor = async (): Promise<void> => {
+    setDoctorBusy(true);
+    setDoctor(null);
+    try {
+      const doc = await getSmokeDoc();
+      const res = await api.doctor(projectDir, doc?.html ?? null, doc?.comp ?? null);
+      setDoctor(res);
+    } catch (e) {
+      setDoctor([{ ok: false, label: '自检没能跑起来', detail: String(e) }]);
+    } finally {
+      setDoctorBusy(false);
+    }
   };
 
   return (
@@ -118,6 +142,39 @@ export function SettingsPanel() {
           {dev && (
             <div className="set-hint">
               按本机 {dev.cores} 线程估算，建议 {dev.suggestParallel} 路；路数太多反而抢 CPU。
+              <button className="btn ghost small" style={{ marginLeft: 8 }}
+                onClick={() => patch({ parallelRender: true, parallelCount: dev.suggestParallel })}>
+                用建议值
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="set-group">
+          <div className="set-label">出片自检</div>
+          <div className="set-hint">
+            不只看参数：会用当前工程真渲 3 帧、编出 MP4 再验大小，几秒钟就能确认「这条片子现在到底能不能出」。
+          </div>
+          <div className="set-row">
+            <span className="set-name">环境与试渲</span>
+            <button className="btn small primary" disabled={doctorBusy} onClick={() => void runDoctor()}>
+              {doctorBusy ? '正在试渲……' : '运行自检'}
+            </button>
+          </div>
+          {doctor && (
+            <div className="doctor-list">
+              {doctor.map((it, i) => (
+                <div className={`doctor-item ${it.ok ? 'ok' : 'bad'}`} key={i}>
+                  <span className="doctor-mark">{it.ok ? '✓' : '✗'}</span>
+                  <span className="doctor-label">{it.label}</span>
+                  <span className="doctor-detail mono" title={it.detail}>{it.detail}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {doctor && doctor.some((d) => !d.ok) && (
+            <div className="set-hint doctor-warn">
+              有项目没过：先看「试渲 3 帧」那条的明细，里面带 ffmpeg 原始报错，照着改就行。
             </div>
           )}
         </div>
@@ -165,6 +222,8 @@ export function SettingsPanel() {
             ))}
           </div>
         </div>
+
+        <div className="set-about mono">Tempus v{APP_VERSION} · 小方工作室 · MIT</div>
       </div>
     </div>
   );

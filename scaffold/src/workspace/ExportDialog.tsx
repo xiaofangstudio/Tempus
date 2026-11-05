@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../core/tauri';
 import type { CompInfo, RenderProgress } from '../core/types';
 import { mixTimelineWav, bytesToBase64, type AudioClip } from '../core/audio';
+import { loadSettings, saveSettings } from '../core/settings';
+import { RenderBar } from '../ui/RenderBar';
 import { IconClose, IconMusic, IconLayers } from '../ui/icons';
 
 /* 导出对话框：合成选择、画质、输出路径、音频混流、并行渲染。
@@ -27,10 +29,18 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
   const [withAudio, setWithAudio] = useState(hasAudio);
-  const [parallel, setParallel] = useState(false);
-  const [parallelN, setParallelN] = useState(4);
+  /* 并行是默认路径 —— 分段同时渲染本来就是这个应用该有的样子。
+   * 只有机器很弱或想复现问题时才需要现场关掉。 */
+  const [parallel, setParallel] = useState(() => loadSettings().parallelRender);
+  const [parallelN, setParallelN] = useState(() => loadSettings().parallelCount || 4);
+  const [fastFrames, setFastFrames] = useState(true);
+  const [dev, setDev] = useState<{ cores: number; suggestParallel: number } | null>(null);
   const [stage, setStage] = useState('');
   const [audioPct, setAudioPct] = useState(0);
+
+  useEffect(() => {
+    api.sysInfo().then((i) => setDev({ cores: i.cores, suggestParallel: i.suggestParallel })).catch(() => {});
+  }, []);
 
   /* 把预览里的音频离线混成 WAV 临时文件，返回路径 */
   const buildAudioTrack = async (): Promise<string | null> => {
@@ -76,7 +86,8 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
       const real = await api.renderExport({
         html, comp, outPath: target, crf, projectDir,
         audioPath,
-        parallel: parallel ? parallelN : 1
+        parallel: parallel ? parallelN : 1,
+        fastFrames
       });
       setDone(real);
     } catch (e) {
@@ -92,7 +103,6 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
     if (p) setOutPath(p);
   };
 
-  const pct = progress && progress.total > 0 ? Math.round((progress.frame / progress.total) * 100) : 0;
   const rendering = busy || (progress != null && !progress.done && !done);
 
   return (
@@ -126,21 +136,33 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
         <div className="form-row">
           <label>并行</label>
           <label className="switch-row">
-            <input type="checkbox" checked={parallel} disabled={rendering} onChange={(e) => setParallel(e.target.checked)} />
+            <input type="checkbox" checked={parallel} disabled={rendering}
+              onChange={(e) => { setParallel(e.target.checked); saveSettings({ parallelRender: e.target.checked }); }} />
             <IconLayers size={13} />
-            <span>分段并行渲染</span>
+            <span>分段并行渲染（默认开）</span>
           </label>
           {parallel && (
             <>
               <input type="number" min={2} max={8} value={parallelN} disabled={rendering}
-                onChange={(e) => setParallelN(Math.max(2, Math.min(8, Number(e.target.value) || 4)))}
+                onChange={(e) => {
+                  const n = Math.max(2, Math.min(8, Number(e.target.value) || 4));
+                  setParallelN(n); saveSettings({ parallelCount: n });
+                }}
                 style={{ width: 62 }} />
               <span style={{ fontSize: 11.5, color: 'var(--txt3)' }}>路</span>
+              {dev && <span style={{ fontSize: 11.5, color: 'var(--txt3)' }}>· 本机 {dev.cores} 核，建议 {dev.suggestParallel} 路</span>}
             </>
           )}
         </div>
+        <div className="form-row">
+          <label>极速</label>
+          <label className="switch-row">
+            <input type="checkbox" checked={fastFrames} disabled={rendering} onChange={(e) => setFastFrames(e.target.checked)} />
+            <span>高速截图（JPEG 95 质量，比无损 PNG 快得多；追求逐像素无损再关掉）</span>
+          </label>
+        </div>
         <div style={{ fontSize: 11.5, color: 'var(--txt3)', margin: '-6px 0 12px 94px' }}>
-          并行会同时开多个无头浏览器分段渲染再拼接，吃 CPU；机器弱就关掉
+          每一路独立无头浏览器 + 独立 ffmpeg，分段同时渲染完再拼接；进度条会分别显示每一路
         </div>
 
         <div className="form-row">
@@ -150,23 +172,14 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
           <button className="btn" onClick={chooseFile} disabled={rendering}>浏览</button>
         </div>
 
-        {rendering && (
+        {rendering && stage === '离线混音' && (
           <>
-            {stage === '离线混音' && (
-              <>
-                <div className="progress-track"><div style={{ width: `${audioPct}%` }} /></div>
-                <div style={{ fontSize: 12, color: 'var(--txt2)' }}>离线混音 {audioPct}%（采样音量包络）</div>
-              </>
-            )}
-            {progress && progress.total > 0 && stage !== '离线混音' && (
-              <>
-                <div className="progress-track"><div style={{ width: `${pct}%` }} /></div>
-                <div style={{ fontSize: 12, color: 'var(--txt2)' }}>
-                  {progress.stage} 第 {progress.frame} / {progress.total} 帧（{pct}%）
-                </div>
-              </>
-            )}
+            <div className="progress-track"><div style={{ width: `${audioPct}%` }} /></div>
+            <div style={{ fontSize: 12, color: 'var(--txt2)' }}>离线混音 {audioPct}%（采样音量包络）</div>
           </>
+        )}
+        {(rendering || done || error) && stage !== '离线混音' && (
+          <RenderBar p={progress} variant="full" fps={comp.fps} />
         )}
         {done && <div style={{ color: 'var(--ok)', fontSize: 13, margin: '8px 0' }}>导出完成：{done}</div>}
         {error && <div style={{ color: 'var(--danger)', fontSize: 12.5, margin: '8px 0', whiteSpace: 'pre-wrap' }}>{error}</div>}
@@ -175,6 +188,7 @@ export function ExportDialog({ comp, projectDir, buildHtml, getPreviewWindow, ha
           {rendering
             ? <button className="btn" onClick={() => api.renderCancel()}>取消渲染</button>
             : <>
+              {done && <button className="btn" onClick={() => api.openPath(done)}>播放成片</button>}
               {done && <button className="btn" onClick={() => api.openPath(done.replace(/[\\/][^\\/]+$/, ''))}>打开所在文件夹</button>}
               <button className="btn" onClick={onClose}>关闭</button>
               <button className="btn primary" onClick={start}>开始导出</button>

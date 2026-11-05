@@ -16,6 +16,7 @@ import { askText, askAlert } from '../ui/dialog';
 import { FramePicker } from '../ui/FramePicker';
 import { buildVisualFile, buildAudioFile, compIdFromPath } from '../core/newfile';
 import { Splitter, remember } from '../ui/Splitter';
+import { RenderBar } from '../ui/RenderBar';
 import { PreviewPane, type PreviewHandle } from './PreviewPane';
 import { Timeline } from './Timeline';
 import { ExportDialog } from './ExportDialog';
@@ -363,6 +364,20 @@ export function Workspace({ projectDir, onExit }: Props) {
   }, [meta, projectDir, refreshMedia]);
   compileNowRef.current = compileNow;
 
+  /* 自动保存是「保存完立刻 onSaved」，等于每敲一下就整包重编译 + 重建 iframe。
+   * 这里把 140ms 内的连续触发合并成一次（MCP 连写多个文件、连按 Ctrl+R 同理）。 */
+  const compileTimerRef = useRef(0);
+  const requestCompile = useCallback((delay = 140): void => {
+    if (compileTimerRef.current) window.clearTimeout(compileTimerRef.current);
+    compileTimerRef.current = window.setTimeout(() => {
+      compileTimerRef.current = 0;
+      void compileNowRef.current();
+    }, delay);
+  }, []);
+  useEffect(() => () => {
+    if (compileTimerRef.current) window.clearTimeout(compileTimerRef.current);
+  }, []);
+
   /* iframe 挂载/更新后：读取注册的合成，并缓存每种合成的导出文档（供 MCP 渲染） */
   const handlePreviewReady = useCallback(() => {
     try {
@@ -393,8 +408,8 @@ export function Workspace({ projectDir, onExit }: Props) {
   }, [projectDir]);
 
   useEffect(() => {
-    if (meta) void compileNow();
-  }, [meta, compileNow]);
+    if (meta) requestCompile(0);
+  }, [meta, requestCompile]);
 
   /* 播放时钟：rAF 按帧率推进 */
   useEffect(() => {
@@ -454,7 +469,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       const root = projectDir.replace(/[\\/]+$/, '');
       const full = root + '/' + String(rel).replace(/\\/g, '/');
       void bus.current.editor?.reloadFile(full);
-      void compileNow();
+      requestCompile();
     });
     return () => { un.then((f) => f()).catch(() => {}); };
   }, [projectDir, compileNow]);
@@ -577,7 +592,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     });
     return () => { un.then((f) => f()).catch(() => {}); };
   }, [createFile, setThemeNow]);
-  const handleSearchChanged = useCallback(() => { void compileNow(); }, [compileNow]);
+  const handleSearchChanged = useCallback(() => { requestCompile(); }, [requestCompile]);
   const handleOpenDiff = useCallback((rel: string, kind: 'worktree' | 'index') => {
     void openGitDiff(rel, kind);
   }, [openGitDiff]);
@@ -589,7 +604,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     { id: 'frame', title: '画幅设置…', run: () => setFramePick(true) },
     { id: 'quickopen', title: '转到文件', hint: 'Ctrl+P', run: () => setQuickOpen(true) },
     { id: 'save', title: '保存全部文件', hint: 'Ctrl+S', run: saveAllNow },
-    { id: 'compile', title: '编译并刷新预览', hint: 'Ctrl+R', run: () => void compileNow() },
+    { id: 'compile', title: '编译并刷新预览', hint: 'Ctrl+R', run: () => requestCompile() },
     { id: 'search', title: '在工程中搜索', hint: 'Ctrl+Shift+F', run: () => setSideTab('search') },
     { id: 'outline', title: '打开大纲', run: () => setSideTab('outline') },
     { id: 'settings', title: '打开设置', hint: 'Ctrl+,', run: () => setSideTab('settings') },
@@ -626,7 +641,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         return;
       }
       if (e.ctrlKey && e.code === 'Backquote') { e.preventDefault(); setTermOpen((v) => !v); }
-      else if (e.ctrlKey && e.code === 'KeyR') { e.preventDefault(); void compileNow(); }
+      else if (e.ctrlKey && e.code === 'KeyR') { e.preventDefault(); requestCompile(); }
       else if (e.code === 'Space') { e.preventDefault(); setPlaying((p) => !p); }
       else if (e.code === 'ArrowLeft') { e.preventDefault(); seek(frameRef.current - 1); }
       else if (e.code === 'ArrowRight') { e.preventDefault(); seek(frameRef.current + 1); }
@@ -634,7 +649,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [seek, compileNow, newFile, toggleTheme]);
+  }, [seek, requestCompile, newFile, toggleTheme]);
 
   const cur = comps.find((c) => c.id === activeComp) ?? comps[0] ?? null;
   const projName = meta?.name ?? projectDir.split(/[\\/]/).pop() ?? '工程';
@@ -721,7 +736,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     },
     {
       id: 'run', label: '运行', items: [
-        { id: 'compile', label: '编译并刷新预览', hint: 'Ctrl+R', run: () => { void compileNow(); } },
+        { id: 'compile', label: '编译并刷新预览', hint: 'Ctrl+R', run: () => { requestCompile(); } },
         { id: 'play', label: playing ? '暂停' : '播放', hint: 'Space', disabled: !cur, run: () => setPlaying((p) => !p) },
         { id: 'first', label: '回到首帧', disabled: !cur, run: () => { setPlaying(false); seek(0); } },
         { id: 'r-s1', sep: true },
@@ -804,7 +819,7 @@ export function Workspace({ projectDir, onExit }: Props) {
             <IconSearch size={15} />
           </button>
           <span className="tb-sep" />
-          <button className="icon-btn tb" title="编译并刷新预览（Ctrl+R）" onClick={() => void compileNow()}>
+          <button className="icon-btn tb" title="编译并刷新预览（Ctrl+R）" onClick={() => requestCompile(0)}>
             <IconRefresh size={15} />
           </button>
           <button className="icon-btn tb" title="导出 MP4（Ctrl+E）" onClick={() => setExportOpen(true)}>
@@ -829,9 +844,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         </div>
 
         <div style={{ flex: 1 }} />
-        {renderProg && !renderProg.done && renderProg.total > 0 && (
-          <span className="ws-render">渲染中 {renderProg.frame}/{renderProg.total}</span>
-        )}
+        {renderProg && <RenderBar p={renderProg} variant="mini" fps={cur?.fps} />}
         {cur && <span className="ws-dim mono">{cur.width}×{cur.height} · {cur.fps}fps · {cur.durationInFrames}帧</span>}
         <button className="btn ghost small" onClick={onExit} title="关闭工程">返回</button>
       </div>
@@ -895,7 +908,17 @@ export function Workspace({ projectDir, onExit }: Props) {
             )}
             {sideTab === 'settings' && (
               <Suspense fallback={<PaneSkeleton text="正在装载设置……" />}>
-                <SettingsPanel />
+                <SettingsPanel
+                  projectDir={projectDir}
+                  getSmokeDoc={async () => {
+                    const b = lastBuildRef.current;
+                    if (!cur || !vendorRef.current || !b) return null;
+                    return {
+                      html: buildDocumentCached(vendorRef.current, b.userJs, b.userCss, cur.id),
+                      comp: cur
+                    };
+                  }}
+                />
               </Suspense>
             )}
           </div>
@@ -910,7 +933,7 @@ export function Workspace({ projectDir, onExit }: Props) {
           <Suspense fallback={<PaneSkeleton text="正在装载编辑器……" />}>
             <EditorPane
               projectDir={projectDir}
-              onSaved={compileNow}
+              onSaved={() => requestCompile()}
               onDirtyChange={setDirtyCount}
               onActiveChange={setActiveFile}
               onCursorChange={setCursor}
@@ -1007,6 +1030,9 @@ export function Workspace({ projectDir, onExit }: Props) {
           </span>
         )}
         {dirtyCount > 0 && <span className="sb-item sb-warn">未保存 {dirtyCount} 个文件（Ctrl+S 保存全部并编译）</span>}
+        <div className="sb-render-slot">
+          <RenderBar p={renderProg} variant="rail" fps={cur?.fps} />
+        </div>
         <span className="sb-spacer" />
         {fileName && <span className="sb-item mono" title={activeFile ?? ''}>{fileName}</span>}
         {cursor && (

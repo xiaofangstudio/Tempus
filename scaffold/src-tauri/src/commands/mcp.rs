@@ -320,7 +320,9 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
                 project_dir: root.to_string_lossy().to_string(),
                 audio_path: None,
                 parallel: None,
+                fast_frames: None,
                 range: None,
+                enc_threads: None,
             };
             // 复用渲染管线（阻塞直到完成）；渲染进度同样发 render-progress 事件
             let app2 = app.clone();
@@ -461,7 +463,9 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
                     project_dir: root.to_string_lossy().to_string(),
                     audio_path: None,       // 音频统一在最后 concat 时混一次
                     parallel,
+                    fast_frames: None,
                     range: None,
+                    enc_threads: None,
                 };
                 crate::commands::render::render_export_sync(app.clone(), req)
                     .map_err(|e| format!("第 {} 段（{}）渲染失败：{}", i + 1, id, e))?;

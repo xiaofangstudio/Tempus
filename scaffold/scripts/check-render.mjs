@@ -1,0 +1,94 @@
+/* 渲染管线静态自检：这些都是 tsc / cargo 检查不到、但一坏就「渲染极慢或白屏」的地方。
+ * 运行：npm run check:render */
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const root = new URL('../', import.meta.url);
+const read = (p) => fs.readFileSync(fileURLToPath(new URL(p, root)), 'utf8');
+let fail = 0;
+const ck = (ok, msg) => {
+  console.log((ok ? '✓ ' : '✗ ') + msg);
+  if (!ok) fail++;
+};
+
+const rs = read('src-tauri/src/commands/render.rs');
+const mcp = read('src-tauri/src/commands/mcp.rs');
+const lib = read('src-tauri/src/lib.rs');
+const compile = read('src/core/compile.ts');
+const settings = read('src/core/settings.ts');
+const tauri = read('src/core/tauri.ts');
+const ws = read('src/workspace/Workspace.tsx');
+const exp = read('src/workspace/ExportDialog.tsx');
+const seq = read('src/workspace/Sequencer.tsx');
+
+/* ① 并行各段必须用独立临时目录，否则互相 remove_dir_all 删掉对方的 page.html / profile */
+const sessionDecl = rs.match(/tempus-render-[^"'`\n]*/g) || [];
+ck(sessionDecl.length > 0 && sessionDecl.every((s) => s.includes('route') || s.includes('}')),
+  '并行各段使用唯一 session 目录（含 route 标识）');
+ck(/next_seq\(\)/.test(rs), '临时目录带全局递增序号，多次导出不会撞');
+ck(!/free_port\(\)/.test(rs) && /next_port\(\)/.test(rs), '调试端口唯一化，不再 bind(0) 后互相抢');
+
+/* ② 并行必须是默认路径 */
+ck(/fn auto_routes\(/.test(rs) && /auto_routes\(total, req\.parallel\)/.test(rs),
+  '未指定路数时后端按 CPU 核数自动并行');
+ck(/available_parallelism/.test(rs), '自动路数取自真实 CPU 核数');
+ck(/parallelRender: true/.test(settings), '偏好设置默认开启并行');
+ck(/loadSettings\(\)\.parallelRender/.test(exp), '导出对话框默认跟随设置');
+ck(/parallel: routes/.test(seq), '序列器每段内部也走并行');
+
+/* ③ 逐帧开销 */
+ck(/fast_frames\.unwrap_or\(true\)/.test(rs) && /"jpeg"/.test(rs), '默认走 JPEG 高速截图');
+ck(/"-preset"[\s\S]{0,90}"veryfast"/.test(rs), 'ffmpeg 使用 veryfast 预设');
+ck(!/"medium"/.test(rs), '没有残留 medium 慢预设');
+ck(/fn pick_encoder/.test(rs) && /libopenh264/.test(rs) && /h264_mf/.test(rs),
+  '编码器按本机实际能力自动挑选（内置 LGPL ffmpeg 只有 libopenh264）');
+ck(/enc_threads/.test(rs) && /"-threads"/.test(rs), '并行时限制每路编码线程，避免 CPU 超订');
+
+/* ⑦ MP4 出片链路的「真能出片」红线 */
+ck(/stderr\(Stdio::piped\(\)\)/.test(rs) && /fn error_tail/.test(rs),
+  'ffmpeg stderr 被读走并带进错误，失败时能看到真实原因');
+ck(/setDeviceMetricsOverride[\s\S]{0,400}Page\.navigate/.test(rs), '视口在页面导航前设定，首帧布局不跑偏');
+ck(/"-t"\./.test(rs) && /"-shortest"/.test(rs) && /apad/.test(rs),
+  '输出时长钉死、音频补静音，音画不会多出一截或互相截断');
+ck(/文件为 0 字节/.test(rs), '渲染 / 拼接完成后校验产物非 0 字节');
+ck(/pub fn doctor/.test(rs) && /试渲 3 帧并编出 MP4/.test(rs) && read('src/ide/SettingsPanel.tsx').includes('runDoctor'),
+  '一键出片自检（真渲 3 帧出 MP4）已接入设置面板');
+
+/* ④ 全局聚合进度 */
+ck(/struct Tracker/.test(rs) && /set_route\(route, done_frames\)/.test(rs),
+  '各路进度由 Tracker 汇总，百分比不会乱跳');
+ck(/app\.emit\("render-progress"/.test(rs), '进度事件仍发到 render-progress');
+ck(/eta_sec/.test(rs) && /speed/.test(rs), '进度带实测速度与剩余时间');
+ck([ws, exp, seq].every((s) => s.includes('RenderBar')), '顶栏 / 导出 / 序列器都挂了进度条');
+
+/* ⑤ 编译 IO */
+ck(/fs_read_sources/.test(lib) && /fsReadSources/.test(tauri) && /fsReadSources\(root\)/.test(compile),
+  '工程源码一次批量预读，已注册并接入 esbuild onLoad');
+ck(/requestCompile/.test(ws), '自动保存的连续重编译被合并');
+
+/* ⑥ MCP 工具表是手写原始字符串，JSON 写错 = AI 一连上就报错 */
+const m = mcp.match(/const TOOLS: &str = r#"([\s\S]*?)"#;/);
+let tools = [];
+if (!m) ck(false, '找到 TOOLS 常量');
+else {
+  try { tools = JSON.parse(m[1]); ck(true, `TOOLS JSON 合法（${tools.length} 个工具）`); }
+  catch (e) { ck(false, 'TOOLS JSON 解析失败：' + e.message); }
+}
+if (tools.length) {
+  const names = tools.map((t) => t.name);
+  ck(new Set(names).size === names.length, '工具名无重复');
+  let bad = 0;
+  for (const t of tools) {
+    if (!t.name || !t.description || !t.inputSchema) { bad++; continue; }
+    const props = t.inputSchema.properties || {};
+    for (const r of t.inputSchema.required || []) if (!props[r]) bad++;
+    for (const v of Object.values(props)) if (!v || !v.type) bad++;
+  }
+  ck(bad === 0, '所有工具 schema 结构完整');
+  const impl = [...mcp.matchAll(/^\s{8}"([a-z_]+)" =>/gm)].map((x) => x[1]);
+  const missing = names.filter((n) => !impl.includes(n));
+  ck(missing.length === 0, missing.length ? '声明了但没实现：' + missing.join(', ') : `${names.length} 个工具全部有实现分支`);
+}
+
+console.log(fail === 0 ? '\n✓ 渲染管线自检全部通过' : `\n✗ 共 ${fail} 处问题`);
+process.exit(fail === 0 ? 0 : 1);

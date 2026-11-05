@@ -4,6 +4,7 @@ import { TEMPLATES, DEFAULT_FRAME, type Template, type FrameSpec } from '../core
 import { frameById, frameIdOf } from '../core/frame';
 import { FrameGrid } from './FramePicker';
 import { loadSettings, saveSettings, onSettings, type Theme } from '../core/settings';
+import { APP_VERSION } from '../core/version';
 import { Logo, IconFolder, IconPlus, IconImport, IconClose, IconWand, IconBranch, IconMcp, IconSun, IconMoon } from './icons';
 import type { RecentItem } from '../core/types';
 
@@ -294,7 +295,7 @@ export function Welcome({ onOpenProject }: { onOpenProject: (dir: string) => voi
       </div>
 
       <div className="welcome-foot">
-        <span>v0.1.0 · 小方工作室 · MIT</span>
+        <span>v{APP_VERSION} · 小方工作室 · MIT</span>
         <button
           className="icon-btn"
           style={{ width: 24, height: 24 }}

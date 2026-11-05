@@ -63,13 +63,37 @@ export async function compileProject(
   }
   const root = projectDir.replace(/[\\/]+$/, '');
 
+  /* 一次 IPC 预读全部源码：原本每个 import 要「判存在 + 读内容」两次跨进程往返，
+   * 工程稍大就是几十次；现在只有一次 fs_read_sources，onLoad 全部走内存。 */
+  const sources = new Map<string, string | null>();
+  let bulkOk = false;
+  try {
+    for (const f of await api.fsReadSources(root)) sources.set(f.path.toLowerCase(), f.text);
+    bulkOk = true;
+  } catch { /* 批量读取不可用时退回逐文件读取，不影响正确性 */ }
+  const read: ReadFn = async (p) => {
+    const key = p.toLowerCase();
+    if (sources.has(key)) return sources.get(key) ?? null;
+    /* 源码已全量在内存里：查不到就是不存在，不再为 10 个候选后缀各发一次 IPC。
+     * node_modules 没有预读（可能很大），仍按需跨进程读并缓存本次结果。 */
+    if (bulkOk && !key.includes('/node_modules/')) return null;
+    try {
+      const t = await api.fsRead(p);
+      sources.set(key, t);
+      return t;
+    } catch {
+      sources.set(key, null);
+      return null;
+    }
+  };
+
   const plugin: esbuild.Plugin = {
     name: 'tempus-fs',
     setup(build) {
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (KNOWN.has(args.path)) return { path: args.path, namespace: 'kv-external' };
         if (/^[A-Za-z]:[\\/]/.test(args.path)) {
-          return { path: args.path, namespace: 'kv-fs', pluginData: { exts: [''] } };
+          return { path: args.path.replace(/\\/g, '/'), namespace: 'kv-fs', pluginData: { exts: [''] } };
         }
         if (args.path.startsWith('.') || args.path.startsWith('/')) {
           // 相对路径 → 工程内绝对路径；补默认扩展名
@@ -87,7 +111,7 @@ export async function compileProject(
         /* 裸导入兜底：按 Node 规则去工程的 node_modules 里找。
          * 这样 `npm i` 到工程目录的第三方包（Remotion 生态组件、工具库等）能直接 import，
          * 不再是"只能 import react/three/tempus"。 */
-        const found = await resolveNodeModule(args.path, args.importer || root, root);
+        const found = await resolveNodeModule(args.path, args.importer || root, root, read);
         if (found) return { path: found, namespace: 'kv-fs', pluginData: { exts: [''] } };
         return {
           errors: [{
@@ -105,18 +129,17 @@ export async function compileProject(
         const exts: string[] = (args.pluginData as any)?.exts ?? [''];
         for (const ext of exts) {
           const p = args.path + ext;
-          if (await safeExists(p)) {
-            const text = await api.fsRead(p);
-            if (p.endsWith('.css')) {
-              return {
-                contents: `const __css=${JSON.stringify(text)};const __s=document.createElement('style');__s.textContent=__css;document.head.appendChild(__s);`,
-                loader: 'js'
-              };
-            }
-            const loader = p.endsWith('.tsx') ? 'tsx' : p.endsWith('.ts') ? 'ts' : p.endsWith('.jsx') ? 'jsx' : 'js';
-            /* esbuild-wasm 的 onLoad 返回值不接受 sourcefile，多传会告警 */
-            return { contents: text, loader, resolveDir: '/' };
+          const text = await read(p);
+          if (text === null) continue;
+          if (p.endsWith('.css')) {
+            return {
+              contents: `const __css=${JSON.stringify(text)};const __s=document.createElement('style');__s.textContent=__css;document.head.appendChild(__s);`,
+              loader: 'js'
+            };
           }
+          const loader = p.endsWith('.tsx') ? 'tsx' : p.endsWith('.ts') ? 'ts' : p.endsWith('.jsx') ? 'jsx' : 'js';
+          /* esbuild-wasm 的 onLoad 返回值不接受 sourcefile，多传会告警 */
+          return { contents: text, loader, resolveDir: '/' };
         }
         return { errors: [{ text: `找不到文件：${args.path}` }] };
       });
@@ -148,18 +171,11 @@ export async function compileProject(
   }
 }
 
-async function safeExists(p: string): Promise<boolean> {
-  try {
-    await api.fsRead(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
+type ReadFn = (p: string) => Promise<string | null>;
 
 /* 按 Node 解析规则找裸导入：从 importer 目录逐级向上，在 node_modules 里找。
  * 支持 package.json 的 module / main，以及常见的 index 兜底。 */
-async function resolveNodeModule(spec: string, importer: string, root: string): Promise<string | null> {
+async function resolveNodeModule(spec: string, importer: string, root: string, read: ReadFn): Promise<string | null> {
   const norm = (p: string): string => p.replace(/\\/g, '/');
   const rootN = norm(root).replace(/\/+$/, '').toLowerCase();
 
@@ -178,9 +194,9 @@ async function resolveNodeModule(spec: string, importer: string, root: string): 
     const pkgBase = base + '/node_modules/' + spec;
 
     const pkgPath = pkgBase + '/package.json';
-    if (await safeExists(pkgPath)) {
+    if ((await read(pkgPath)) !== null) {
       try {
-        const pkg = JSON.parse(await api.fsRead(pkgPath)) as {
+        const pkg = JSON.parse((await read(pkgPath)) ?? '') as {
           module?: string; main?: string; exports?: unknown; browser?: string | Record<string, string>;
         };
         const cands: string[] = [];
@@ -190,14 +206,14 @@ async function resolveNodeModule(spec: string, importer: string, root: string): 
         cands.push('index.js', 'index.mjs', 'index.ts');
         for (const c of cands) {
           const p = normalizePath(pkgBase + '/' + c.replace(/^\.\//, ''), root);
-          if (await safeExists(p)) return p;
+          if ((await read(p)) !== null) return p;
         }
       } catch { /* package.json 不合法，继续试直接文件 */ }
     }
 
     for (const ext of ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '/index.js', '/index.mjs']) {
       const p = normalizePath(pkgBase + ext, root);
-      if (await safeExists(p)) return p;
+      if ((await read(p)) !== null) return p;
     }
   }
   return null;

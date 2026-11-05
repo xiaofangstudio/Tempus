@@ -40,6 +40,49 @@ pub fn fs_read(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("读取失败 {}: {}", path, e))
 }
 
+#[derive(Serialize)]
+pub struct SourceFile {
+    pub path: String,
+    pub text: String,
+}
+
+/* 一次 IPC 把工程源码全部读进前端内存。
+ * esbuild-wasm 的 onLoad 原本每个 import 都要 fs_read 一次（判存在 + 读内容各一次），
+ * 文件一多就是几十次跨进程往返 —— 写代码后预览卡顿的大头。 */
+#[tauri::command]
+pub fn fs_read_sources(root: String) -> Result<Vec<SourceFile>, String> {
+    let mut out: Vec<SourceFile> = Vec::new();
+    // node_modules 单独走按需读取（可能很大）；其余目录全量预读，
+    // 但 assets 不能跳 —— 用户可能 import 里面的 .json 数据文件。
+    let skip: [&str; 6] = ["node_modules", ".git", "out", "dist", "target", ".tempus"];
+    let mut stack: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(&root)];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= 800 { break; }
+        let rd = match std::fs::read_dir(&dir) { Ok(r) => r, Err(_) => continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !skip.contains(&name.as_str()) { stack.push(p); }
+                continue;
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css" | "json") {
+                continue;
+            }
+            if e.metadata().map(|m| m.len()).unwrap_or(0) > 4 * 1024 * 1024 { continue; }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                out.push(SourceFile {
+                    path: p.to_string_lossy().replace('\\', "/"),
+                    text,
+                });
+                if out.len() >= 800 { break; }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub fn fs_write(path: String, contents: String) -> Result<(), String> {
     if let Some(parent) = Path::new(&path).parent() {

@@ -3917,7 +3917,7 @@ dependencies = [
 
 [[package]]
 name = "tempus"
-version = "0.1.0"
+version = "1.3.2"
 dependencies = [
  "base64 0.22.1",
  "portable-pty",

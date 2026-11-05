@@ -1,11 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { FileEntry, RecentItem, CompInfo, Mark } from './types';
+import type { FileEntry, RecentItem, CompInfo, Mark, DoctorItem } from './types';
 
 /* 全部后端命令的封装。命名与 Rust 端 #[tauri::command] 一一对应。 */
 
 export const api = {
   fsList: (dir: string) => invoke<FileEntry[]>('fs_list', { dir }),
   fsRead: (path: string) => invoke<string>('fs_read', { path }),
+  /** 一次把工程源码全读回来，供 esbuild 的 onLoad 走内存（省掉几十次 IPC） */
+  fsReadSources: (root: string) => invoke<{ path: string; text: string }[]>('fs_read_sources', { root }),
   fsWrite: (path: string, contents: string) => invoke<void>('fs_write', { path, contents }),
   /* 二进制（base64）：素材给预览用 blob URL，离线混音的 WAV 写回磁盘 */
   fsReadBytes: (path: string) => invoke<string>('fs_read_bytes', { path }),
@@ -36,10 +38,15 @@ export const api = {
     projectDir: string;
     /** 离线混好的整条音轨（WAV），不传即无声 */
     audioPath?: string | null;
-    /** 并行渲染进程数，1 = 串行 */
+    /** 并行渲染进程数；不传 = 后端按 CPU 核数自动决定（推荐） */
     parallel?: number;
+    /** 极速截图：JPEG 高质量代替无损 PNG，默认 true；追求极致画质可设 false */
+    fastFrames?: boolean;
   }) => invoke<string>('render_export', { req }),
   renderCancel: () => invoke<void>('render_cancel'),
+  /** 出片自检：环境 + 真渲 3 帧编出 MP4（传 null 则只查环境） */
+  doctor: (projectDir: string, html: string | null, comp: CompInfo | null) =>
+    invoke<DoctorItem[]>('doctor', { projectDir, html, comp }),
   /** 多段拼接（序列器）：可选的整条配乐 */
   videoConcat: (paths: string[], out: string, audioPath?: string | null) =>
     invoke<void>('video_concat', { paths, out, audioPath: audioPath ?? null }),

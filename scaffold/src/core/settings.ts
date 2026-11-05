@@ -19,6 +19,9 @@ export type Settings = {
 };
 
 const KEY = 'tempus.settings.v1';
+/* 旧版本默认 false 且会把整个对象写进 localStorage；v2 起改成默认开，
+ * 做一次性迁移（之后用户主动关掉不会被翻回来）。 */
+const PAR_MIG = 'tempus.settings.parallel.v2';
 
 const DEFAULTS: Settings = {
   fontSize: 13.5,
@@ -27,7 +30,7 @@ const DEFAULTS: Settings = {
   autoSave: false,
   density: 'comfortable',
   theme: 'light',
-  parallelRender: false,
+  parallelRender: true,
   parallelCount: 4
 };
 
@@ -39,6 +42,11 @@ export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) s = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
+    if (s.parallelRender === false && !localStorage.getItem(PAR_MIG)) {
+      s.parallelRender = true;
+      localStorage.setItem(PAR_MIG, '1');
+      localStorage.setItem(KEY, JSON.stringify(s));
+    }
   } catch { /* 存储不可用时用默认值 */ }
   cache = s;
   return s;
