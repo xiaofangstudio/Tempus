@@ -45,6 +45,36 @@ export const { Scene, PerspectiveCamera, OrthographicCamera, WebGLRenderer, Obje
 
 const KNOWN = new Set(Object.keys(EXTERNALS));
 
+/* 工程源码内存缓存：打开工程时 project_bundle 一次填好，
+ * 之后每次保存触发的重编译不再整包 fs_read_sources（800 个文件就是 800 次磁盘读）。
+ * 编辑器保存 / MCP 改写 / 新建删除文件时同步更新这张表，保证预览永远读的是最新内容。 */
+const sourceCache = new Map<string, Map<string, string>>();
+
+const rootKey = (root: string): string => root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+export function primeProjectSources(root: string, files: { path: string; text: string }[]): void {
+  const m = new Map<string, string>();
+  for (const f of files) m.set(f.path.replace(/\\/g, '/').toLowerCase(), f.text);
+  sourceCache.set(rootKey(root), m);
+}
+
+export function putProjectSource(root: string, path: string, text: string): void {
+  const m = sourceCache.get(rootKey(root));
+  if (m) m.set(path.replace(/\\/g, '/').toLowerCase(), text);
+}
+
+export function dropProjectSource(root: string, path: string): void {
+  sourceCache.get(rootKey(root))?.delete(path.replace(/\\/g, '/').toLowerCase());
+}
+
+export function invalidateProjectSources(root: string): void {
+  sourceCache.delete(rootKey(root));
+}
+
+export function cachedSourceCount(root: string): number {
+  return sourceCache.get(rootKey(root))?.size ?? 0;
+}
+
 export type CompileResult = {
   ok: boolean;
   userJs?: string;
@@ -63,23 +93,40 @@ export async function compileProject(
   }
   const root = projectDir.replace(/[\\/]+$/, '');
 
-  /* 一次 IPC 预读全部源码：原本每个 import 要「判存在 + 读内容」两次跨进程往返，
-   * 工程稍大就是几十次；现在只有一次 fs_read_sources，onLoad 全部走内存。 */
+  /* 源码来源：优先用 project_bundle 建立的内存缓存；
+   * 没有缓存才走一次 fs_read_sources（旧路径，仍然保留作兜底）。 */
+  const rk = rootKey(root);
+  let cache = sourceCache.get(rk);
+  if (!cache) {
+    cache = new Map<string, string>();
+    sourceCache.set(rk, cache);
+  }
   const sources = new Map<string, string | null>();
   let bulkOk = false;
-  try {
-    for (const f of await api.fsReadSources(root)) sources.set(f.path.toLowerCase(), f.text);
+  if (cache && cache.size > 0) {
+    for (const [k, v] of cache) sources.set(k, v);
     bulkOk = true;
-  } catch { /* 批量读取不可用时退回逐文件读取，不影响正确性 */ }
+  } else {
+    try {
+      for (const f of await api.fsReadSources(root)) {
+        const k = f.path.replace(/\\/g, '/').toLowerCase();
+        sources.set(k, f.text);
+        if (cache) cache.set(k, f.text);
+      }
+      bulkOk = true;
+    } catch { /* 批量读取不可用时退回逐文件读取，不影响正确性 */ }
+  }
   const read: ReadFn = async (p) => {
-    const key = p.toLowerCase();
+    const key = p.replace(/\\/g, '/').toLowerCase();
     if (sources.has(key)) return sources.get(key) ?? null;
-    /* 源码已全量在内存里：查不到就是不存在，不再为 10 个候选后缀各发一次 IPC。
-     * node_modules 没有预读（可能很大），仍按需跨进程读并缓存本次结果。 */
-    if (bulkOk && !key.includes('/node_modules/')) return null;
+    /* 缓存里没有：可能是刚新建的文件、node_modules、或工程外路径。
+     * 继续按需读一次，并回填缓存（只缓存工程内源文件，避免把 node_modules 全灌进来）。 */
     try {
       const t = await api.fsRead(p);
       sources.set(key, t);
+      if (cache && key.startsWith(rk + '/') && !key.includes('/node_modules/')) {
+        cache.set(key, t);
+      }
       return t;
     } catch {
       sources.set(key, null);

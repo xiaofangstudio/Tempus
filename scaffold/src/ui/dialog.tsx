@@ -40,7 +40,17 @@ type AlertReq = {
   wide?: boolean;
 };
 
-type Req = TextReq | ConfirmReq | AlertReq;
+/** 密码输入：导出加密工程包、以及少数需要现场验证的场景 */
+type PasswordReq = {
+  kind: 'password';
+  title: string;
+  label?: string;
+  placeholder?: string;
+  okText?: string;
+  hint?: string;
+};
+
+type Req = TextReq | ConfirmReq | AlertReq | PasswordReq;
 
 type Pending = { req: Req; resolve: (v: unknown) => void };
 
@@ -80,6 +90,11 @@ export function askAlert(o: Omit<AlertReq, 'kind'>): Promise<void> {
   return open<void>({ kind: 'alert', ...o });
 }
 
+/** 密码输入。取消返回 null；仅用于导出等现场确认，不保存密码。 */
+export function askPassword(o: Omit<PasswordReq, 'kind'>): Promise<string | null> {
+  return open<string | null>({ kind: 'password', ...o });
+}
+
 function close(value: string | null | boolean | undefined): void {
   const p = pending;
   pending = null;
@@ -96,11 +111,11 @@ export function DialogHost(): React.ReactElement | null {
   /* 打开时：文本类型自动聚焦并全选（重命名场景直接覆盖输入），确认类型聚焦确定按钮 */
   useEffect(() => {
     if (!cur) return;
-    if (cur.req.kind === 'text') {
-      setText(cur.req.value ?? '');
+    if (cur.req.kind === 'text' || cur.req.kind === 'password') {
+      setText(cur.req.kind === 'text' ? (cur.req.value ?? '') : '');
       requestAnimationFrame(() => {
         inputRef.current?.focus();
-        inputRef.current?.select();
+        if (cur.req.kind === 'text') inputRef.current?.select();
       });
     } else {
       requestAnimationFrame(() => okRef.current?.focus());
@@ -111,8 +126,9 @@ export function DialogHost(): React.ReactElement | null {
 
   const req = cur.req;
   const isText = req.kind === 'text';
+  const isPassword = req.kind === 'password';
   const isAlert = req.kind === 'alert';
-  const cancelValue = isText ? null : isAlert ? undefined : false;
+  const cancelValue = isText || isPassword ? null : isAlert ? undefined : false;
   const okText = req.okText ?? (isAlert ? '知道了' : '确定');
 
   const submit = (): void => {
@@ -120,6 +136,9 @@ export function DialogHost(): React.ReactElement | null {
       const v = text.trim();
       if (!v) return;
       close(v);
+    } else if (req.kind === 'password') {
+      if (!text) return;
+      close(text);
     } else if (req.kind === 'alert') {
       close(undefined);
     } else {
@@ -142,17 +161,20 @@ export function DialogHost(): React.ReactElement | null {
         }}
       >
         <div className="dialog-title">{req.title}</div>
-        {req.kind === 'text' ? (
+        {req.kind === 'text' || req.kind === 'password' ? (
           <>
             {req.label && <div className="dialog-label">{req.label}</div>}
             <input
               ref={inputRef}
               className="dialog-input"
+              type={isPassword ? 'password' : 'text'}
               value={text}
               spellCheck={false}
+              autoComplete="off"
               placeholder={req.placeholder ?? ''}
               onChange={(e) => setText(e.target.value)}
             />
+            {req.kind === 'password' && req.hint && <div className="dialog-hint">{req.hint}</div>}
           </>
         ) : (
           <div className={`dialog-msg ${req.kind === 'alert' && req.mono ? 'mono' : ''}`}>{req.message}</div>
@@ -165,7 +187,7 @@ export function DialogHost(): React.ReactElement | null {
             ref={okRef}
             className={`btn small ${req.kind === 'confirm' && req.danger ? 'danger' : 'primary'}`}
             onClick={submit}
-            disabled={req.kind === 'text' && !text.trim()}
+            disabled={(req.kind === 'text' && !text.trim()) || (req.kind === 'password' && !text)}
           >
             {okText}
           </button>

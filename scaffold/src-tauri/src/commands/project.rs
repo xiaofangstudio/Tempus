@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tauri::Manager;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
 
 fn app_data_dir(app: &tauri::AppHandle) -> PathBuf {
     app.path()
@@ -95,7 +98,7 @@ pub fn recent_remove(app: tauri::AppHandle, path: String) -> Result<(), String> 
     std::fs::write(recent_file(&app), json).map_err(|e| e.to_string())
 }
 
-fn now_string() -> String {
+pub fn now_string() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     // 简单换算为 UTC 日期时间（不依赖外部库）
@@ -136,6 +139,16 @@ pub fn pick_save_file(title: String, default_name: String, ext: String) -> Optio
     dlg.save_file().map(|p| p.to_string_lossy().to_string())
 }
 
+/* 打开文件对话框（旧版导入工程包错用了“保存”对话框，选不到已有 .tempus） */
+#[tauri::command]
+pub fn pick_open_file(title: String, exts: Vec<String>) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new().set_title(&title);
+    for e in &exts {
+        dlg = dlg.add_filter(&format!("*.{}", e), &[e.as_str()]);
+    }
+    dlg.pick_file().map(|p| p.to_string_lossy().to_string())
+}
+
 fn walk_files(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let p = e.path();
@@ -150,12 +163,152 @@ fn walk_files(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), String
     Ok(())
 }
 
+#[derive(Serialize)]
+pub struct SourceFile {
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+pub struct IndexEntry {
+    pub name: String,
+    pub path: String,
+    pub rel: String,
+    #[serde(rename = "isDir")]
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Serialize)]
+pub struct ProjectBundle {
+    /** project.json 原文；缺失时为 None（前端给出人话错误） */
+    pub meta: Option<String>,
+    pub sources: Vec<SourceFile>,
+    pub files: Vec<IndexEntry>,
+    pub security: crate::commands::security::SecurityStatus,
+    /** 后端这一趟走了多久（毫秒），给「导入更快」一个可验证的数字 */
+    pub ms: u64,
+}
+
+fn is_skip_dir(name: &str) -> bool {
+    matches!(name, "node_modules" | ".git" | "out" | "dist" | "target" | ".tempus" | ".cache")
+        || name.starts_with('.')
+}
+
+/* 工程一次装载：project.json + 全部源码 + 文件索引，一趟 IPC 搞定。
+ * 以前打开工程要四五次跨进程往返，先读 meta、再批量读源码、Ctrl+P 又逐目录列一遍；
+ * 目录一深，光是索引就要几百毫秒。现在一次遍历、并行读文件。 */
 #[tauri::command]
-pub fn project_export_zip(project_dir: String, out_path: String) -> Result<(), String> {
+pub fn project_bundle(root: String) -> Result<ProjectBundle, String> {
+    let started = Instant::now();
+    let base = Path::new(&root);
+    if !base.is_dir() {
+        return Err(format!("工程目录不存在：{}", root));
+    }
+    let mut index: Vec<IndexEntry> = Vec::new();
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![base.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let is_dir = p.is_dir();
+            if is_dir {
+                if !is_skip_dir(&name) { stack.push(p); }
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let rel = p.strip_prefix(base)
+                .map(|x| x.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if index.len() < 3000 {
+                index.push(IndexEntry {
+                    name: name.clone(),
+                    path: p.to_string_lossy().to_string(),
+                    rel: rel.clone(),
+                    is_dir: false,
+                    size,
+                });
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css" | "json" | "md" | "html")
+                && size <= 4 * 1024 * 1024
+                && candidates.len() < 800
+            {
+                candidates.push((p, rel));
+            }
+        }
+    }
+    index.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+
+    let sources = read_texts_parallel(&candidates);
+    let meta = std::fs::read_to_string(base.join("project.json")).ok();
+    let security = crate::commands::security::SecurityStatus::from(
+        &crate::commands::security::security_of(&root),
+    );
+
+    Ok(ProjectBundle {
+        meta,
+        sources,
+        files: index,
+        security,
+        ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/* 多线程读源码：机械盘 / 大工程下比逐个 read_to_string 快一截。
+ * 线程数按核数但不超过 6 —— 这里主要是 IO，开太多反而抢。 */
+fn read_texts_parallel(files: &[(PathBuf, String)]) -> Vec<SourceFile> {
+    if files.is_empty() { return Vec::new(); }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let workers = cores.min(6).max(1).min(files.len());
+    if workers <= 1 || files.len() < 12 {
+        return files.iter().filter_map(|(p, _rel)| {
+            std::fs::read_to_string(p).ok().map(|text| SourceFile {
+                path: p.to_string_lossy().replace('\\', "/"),
+                text,
+            })
+        }).collect();
+    }
+    let chunk = (files.len() + workers - 1) / workers;
+    let mut out: Vec<SourceFile> = Vec::with_capacity(files.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for part in files.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                let mut v = Vec::with_capacity(part.len());
+                for (p, _rel) in part {
+                    if let Ok(text) = std::fs::read_to_string(p) {
+                        v.push(SourceFile {
+                            path: p.to_string_lossy().replace('\\', "/"),
+                            text,
+                        });
+                    }
+                }
+                v
+            }));
+        }
+        for h in handles {
+            if let Ok(v) = h.join() { out.extend(v); }
+        }
+    });
+    out
+}
+
+
+#[tauri::command]
+pub fn project_export_zip(project_dir: String, out_path: String, password: Option<String>) -> Result<(), String> {
     let dir = Path::new(&project_dir);
     if !dir.is_dir() {
         return Err(format!("工程目录不存在：{}", project_dir));
     }
+    // 「导出工程包也要密码」打开时，这里就是第二道门；工程包本身仍带密码摘要
+    crate::commands::security::verify_export(&project_dir, password.as_deref())?;
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     walk_files(dir, &mut files)?;
     let file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
@@ -173,32 +326,122 @@ pub fn project_export_zip(project_dir: String, out_path: String) -> Result<(), S
     Ok(())
 }
 
+#[derive(Serialize, Clone)]
+pub struct ImportProgress {
+    pub done: usize,
+    pub total: usize,
+    pub name: String,
+}
+
+/* .tempus 工程包导入：多线程并行解压 + 进度事件。
+ * 旧版一个线程逐个 entry 读进内存再写盘，带 assets 的工程包会卡好几秒；
+ * 现在按 entry 轮询分给多条线程，各自开一个 ZipArchive 解自己那一份。 */
 #[tauri::command]
 pub fn project_import_zip(app: tauri::AppHandle, zip_path: String, dest_dir: String) -> Result<String, String> {
-    let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-    // 工程解到 dest_dir/<zip 文件名>/
+    let started = Instant::now();
+    let f = std::fs::File::open(&zip_path).map_err(|e| format!("打不开工程包：{}", e))?;
+    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("不是有效的 zip：{}", e))?;
+    let total = archive.len();
+    let mut entries: Vec<(String, bool)> = Vec::with_capacity(total);
+    for i in 0..total {
+        let e = archive.by_index(i).map_err(|e| e.to_string())?;
+        entries.push((e.name().replace('\\', "/"), e.is_dir()));
+    }
+    drop(archive);
+
+    // 工程包可能是在「工程文件夹里再打包」的：所有文件都在同一个顶层目录下。
+    // 找到 project.json 的位置，若整个包都在这个前缀里，就把它剥掉，导入后仍是标准工程。
+    let prefix = entries.iter()
+        .find(|(n, _)| n.ends_with("project.json") && !n.starts_with("__MACOSX"))
+        .map(|(n, _)| n.trim_end_matches("project.json").to_string())
+        .filter(|p| !p.is_empty())
+        .filter(|p| entries.iter().all(|(n, _)| n == p || n.starts_with(p)))
+        .unwrap_or_default();
+
     let stem = Path::new(&zip_path)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "导入工程".into());
     let dest = unique_dir(Path::new(&dest_dir), &stem);
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let rel = entry.name().replace('\\', "/");
-        if rel.contains("..") { continue; }
-        let out = dest.join(&rel);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(p) = out.parent() {
-                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            std::fs::write(&out, buf).map_err(|e| e.to_string())?;
+
+    let jobs: Vec<(usize, String, bool)> = entries.into_iter().enumerate()
+        .filter(|(_, (n, _))| {
+            !n.starts_with("__MACOSX/")
+                && !n.ends_with(".DS_Store")
+                && !n.contains("..")
+                && n.len() < 512
+        })
+        .map(|(i, (n, d))| (i, n.strip_prefix(&prefix).unwrap_or(&n).to_string(), d))
+        .filter(|(_, n, d)| !n.is_empty() || *d)
+        .collect();
+    let total_jobs = jobs.len();
+
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let workers = cores.min(8).max(1).min(total_jobs.max(1));
+    let jobs = Arc::new(jobs);
+    let done = Arc::new(AtomicUsize::new(0));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+
+    std::thread::scope(|s| {
+        for worker in 0..workers {
+            let jobs = Arc::clone(&jobs);
+            let errors = Arc::clone(&errors);
+            let done = Arc::clone(&done);
+            let last_emit = Arc::clone(&last_emit);
+            let dest = dest.clone();
+            let zip_path = zip_path.clone();
+            let app = app.clone();
+            s.spawn(move || {
+                let mut archive = match std::fs::File::open(&zip_path)
+                    .ok()
+                    .and_then(|f| zip::ZipArchive::new(f).ok())
+                {
+                    Some(a) => a,
+                    None => {
+                        errors.lock().unwrap().push("解压线程打不开工程包".into());
+                        return;
+                    }
+                };
+                for i in (worker..jobs.len()).step_by(workers) {
+                    let (entry_index, rel, is_dir) = &jobs[i];
+                    let out = dest.join(rel);
+                    let res = (|| -> Result<(), String> {
+                        if *is_dir {
+                            std::fs::create_dir_all(&out).map_err(|e| e.to_string())
+                        } else {
+                            if let Some(p) = out.parent() {
+                                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                            }
+                            let mut entry = archive.by_index(*entry_index).map_err(|e| e.to_string())?;
+                            // 先写 .part 再改名：导入中途崩溃不会留下半截源码
+                            let file_name = out.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                            let tmp = out.with_file_name(format!("{}.part", file_name));
+                            let mut buf = Vec::with_capacity(entry.size() as usize);
+                            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                            std::fs::write(&tmp, &buf).map_err(|e| e.to_string())?;
+                            std::fs::rename(&tmp, &out).map_err(|e| e.to_string())
+                        }
+                    })();
+                    if let Err(e) = res { errors.lock().unwrap().push(format!("{}：{}", rel, e)); }
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mut last = last_emit.lock().unwrap();
+                    if last.elapsed() >= Duration::from_millis(80) || n == total_jobs {
+                        *last = Instant::now();
+                        let _ = app.emit("project-import-progress", ImportProgress {
+                            done: n,
+                            total: total_jobs,
+                            name: rel.clone(),
+                        });
+                    }
+                }
+            });
         }
+    });
+
+    if let Some(e) = errors.lock().unwrap().first() {
+        return Err(format!("导入失败：{}", e));
     }
     if !dest.join("project.json").is_file() {
         return Err("压缩包里没有 project.json，不是 Tempus 工程包".into());
@@ -211,6 +454,7 @@ pub fn project_import_zip(app: tauri::AppHandle, zip_path: String, dest_dir: Str
     .unwrap_or(stem);
     let path = dest.to_string_lossy().to_string();
     recent_push(app, path.clone(), name)?;
+    let _ = started.elapsed();
     Ok(path)
 }
 

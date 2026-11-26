@@ -34,6 +34,9 @@ export const IconExport = ({ size, style }: P) => (
 export const IconFolder = ({ size, style }: P) => (
   <svg {...s(size)} style={style} viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
 );
+export const IconLock = ({ size, style }: P) => (
+  <svg {...s(size)} style={style} viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /><circle cx="12" cy="15" r="1.4" /></svg>
+);
 export const IconFile = ({ size, style }: P) => (
   <svg {...s(size)} style={style} viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>
 );

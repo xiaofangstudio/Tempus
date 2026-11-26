@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api } from '../core/tauri';
+import { api, listen } from '../core/tauri';
 import { TEMPLATES, DEFAULT_FRAME, type Template, type FrameSpec } from '../core/templates';
 import { frameById, frameIdOf } from '../core/frame';
 import { FrameGrid } from './FramePicker';
@@ -190,16 +190,23 @@ export function Welcome({ onOpenProject }: { onOpenProject: (dir: string) => voi
   };
 
   const importZip = async (): Promise<void> => {
-    const zip = await api.pickSaveFile('选择 .tempus 工程包', '', 'tempus');
+    // 旧版误用了「保存文件」对话框，用户根本选不到已有的 .tempus；这里改成打开文件
+    const zip = await api.pickOpenFile('选择 .tempus 工程包', 'tempus');
     if (!zip) return;
     setBusy('正在导入……');
+    let un: (() => void) | null = null;
     try {
-      const destRoot = zip.replace(/[\\/]+$/, '').replace(/\.tempus$/, '');
+      un = await listen<{ done: number; total: number; name: string }>('project-import-progress', (p) => {
+        setBusy(`正在导入 ${p.total ? Math.round((p.done / p.total) * 100) : 0}%（${p.done}/${p.total}）`);
+      });
+      // 解到压缩包所在目录 / 包名；Rust 内部会自动避开重名（foo-2）
+      const destRoot = zip.replace(/[\\/][^\\/]+$/, '');
       const projDir = await api.projectImportZip(zip, destRoot);
       onOpenProject(projDir);
     } catch (e) {
       alert('导入失败：' + String(e));
     } finally {
+      un?.();
       setBusy('');
     }
   };

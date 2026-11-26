@@ -95,15 +95,13 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
     } catch { /* 未就绪 */ }
   }, [playing]);
 
-  useEffect(() => {
-    // srcDoc 变化 → iframe 重载 → load 后回调
-    const ifr = iframeRef.current;
-    if (!ifr) return;
-    const onLoad = (): void => { onReady(); applyVol(); };
-    ifr.addEventListener('load', onLoad);
-    return () => ifr.removeEventListener('load', onLoad);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onReady]);
+  /* srcDoc 变化 → iframe 重载 → load 后回调。
+   * 用 JSX onLoad 而不是 effect 里 addEventListener：首屏文档可能在上一个 effect
+   * 执行前就 load 完（内联文档极快），错过事件就永远读不到合成、帧数停在 0/0。 */
+  const handleIframeLoad = (): void => {
+    onReady();
+    applyVol();
+  };
 
   /* 舞台尺寸跟踪 */
   useLayoutEffect(() => {
@@ -209,7 +207,7 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
                 border: 'none', background: '#000',
                 transform: `scale(${scale})`, transformOrigin: 'top left',
                 outline: 'none'
-              }} srcDoc={srcDoc} sandbox="allow-scripts allow-same-origin" />
+              }} srcDoc={srcDoc} onLoad={handleIframeLoad} sandbox="allow-scripts allow-same-origin" />
             </div>
           : <div className="preview-empty">
               <IconPlay size={30} />

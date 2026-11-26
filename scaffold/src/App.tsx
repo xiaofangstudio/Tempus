@@ -6,6 +6,8 @@ import { ErrorBoundary } from './ui/ErrorBoundary';
 import { DialogHost } from './ui/dialog';
 import { applyDensity, applyTheme, loadSettings } from './core/settings';
 import { api, listen } from './core/tauri';
+import { needsUnlock } from './core/security';
+import { UnlockDialog } from './ui/UnlockDialog';
 import { IconClose, IconInfo } from './ui/icons';
 
 type Page = { kind: 'loading' } | { kind: 'welcome' } | { kind: 'ws'; dir: string };
@@ -64,6 +66,28 @@ export default function App() {
     return wsDir ? { kind: 'ws', dir: wsDir } : { kind: 'loading' };
   });
   const { err, dismiss } = useErrorBanner();
+  const [unlock, setUnlock] = useState<{ dir: string; name: string; status: Awaited<ReturnType<typeof api.lockStatus>> } | null>(null);
+
+  /* 所有进入工作区的路径都走这里：最近工程、打开文件夹、导入工程包。
+   * 受密码保护的工程先过解锁屏，成功才进；本会话内再次打开同一个工程不重复弹。 */
+  const openProject = useCallback(async (dir: string): Promise<void> => {
+    try {
+      const status = await api.lockStatus(dir);
+      if (!needsUnlock(status, dir)) {
+        setPage({ kind: 'ws', dir });
+        return;
+      }
+      let name = '';
+      try {
+        const raw = await api.fsRead(dir.replace(/[\\/]+$/, '') + '/project.json');
+        name = (JSON.parse(raw) as { name?: string }).name ?? '';
+      } catch { /* 没有 project.json 时用目录名兜底 */ }
+      setUnlock({ dir, name, status });
+    } catch {
+      // 工程本身读不到就让工作区去报具体错误，别把入口卡死
+      setPage({ kind: 'ws', dir });
+    }
+  }, []);
 
   /* 界面密度与主题首帧即生效，避免闪一下 */
   useEffect(() => {
@@ -89,7 +113,7 @@ export default function App() {
   if (page.kind === 'loading') {
     content = <Loading onDone={() => setPage({ kind: 'welcome' })} />;
   } else if (page.kind === 'welcome') {
-    content = <Welcome onOpenProject={(dir) => setPage({ kind: 'ws', dir })} />;
+    content = <Welcome onOpenProject={(dir) => { void openProject(dir); }} />;
   } else {
     content = <Workspace projectDir={page.dir} onExit={() => setPage({ kind: 'welcome' })} />;
   }
@@ -103,6 +127,19 @@ export default function App() {
       </div>
       <ErrorBoundary>{content}</ErrorBoundary>
       <DialogHost />
+      {unlock && (
+        <UnlockDialog
+          projectDir={unlock.dir}
+          projectName={unlock.name}
+          status={unlock.status}
+          onCancel={() => setUnlock(null)}
+          onUnlocked={() => {
+            const dir = unlock.dir;
+            setUnlock(null);
+            setPage({ kind: 'ws', dir });
+          }}
+        />
+      )}
       {err && (
         <div className="err-banner" role="alert">
           <IconInfo size={15} />

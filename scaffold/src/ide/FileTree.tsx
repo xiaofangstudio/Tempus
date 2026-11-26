@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../core/tauri';
+import { putProjectSource, invalidateProjectSources } from '../core/compile';
 import { IconFile, IconFolder, IconPlus, IconTrash, IconRefresh } from '../ui/icons';
 import { askText, askConfirm } from '../ui/dialog';
 import type { FileEntry } from '../core/types';
@@ -92,12 +93,12 @@ function FileTreeImpl({ projectDir, bus, onDirtyTree }: Props) {
     try {
       if (isDir) await api.fsMkdir(p);
       else {
-        await api.fsWrite(
-          p,
-          /\.(tsx|jsx)$/i.test(name)
-            ? `import React from 'react';\nimport { useFrame, AbsoluteFill } from 'tempus';\n\nexport default function Scene() {\n  const frame = useFrame();\n  return <AbsoluteFill style={{ background: '#081427' }} />;\n}\n`
-            : ''
-        );
+        const content = /\.(tsx|jsx)$/i.test(name)
+          ? `import React from 'react';\nimport { useFrame, AbsoluteFill } from 'tempus';\n\nexport default function Scene() {\n  const frame = useFrame();\n  return <AbsoluteFill style={{ background: '#081427' }} />;\n}\n`
+          : '';
+        await api.fsWrite(p, content);
+        // 刚建的文件还没进内存源码缓存，补进去，下一次编译就能直接 import
+        putProjectSource(projectDir, p, content);
       }
       if (dir !== projectDir && !expanded.has(dir)) {
         setExpanded((s) => new Set(s).add(dir));
@@ -120,6 +121,7 @@ function FileTreeImpl({ projectDir, bus, onDirtyTree }: Props) {
     const to = node.path.slice(0, node.path.length - node.name.length) + name;
     try {
       await api.fsRename(node.path, to);
+      invalidateProjectSources(projectDir);
       bus.current.editor?.closeTab(node.path);
       refresh();
     } catch (e) { setErr('重命名失败：' + String(e)); }
@@ -135,6 +137,7 @@ function FileTreeImpl({ projectDir, bus, onDirtyTree }: Props) {
     if (!ok) return;
     try {
       await api.fsDelete(node.path);
+      invalidateProjectSources(projectDir);
       bus.current.editor?.closeTab(node.path);
       refresh();
     } catch (e) { setErr('删除失败：' + String(e)); }

@@ -55,7 +55,7 @@ ck(/pub fn doctor/.test(rs) && /试渲 3 帧并编出 MP4/.test(rs) && read('src
   '一键出片自检（真渲 3 帧出 MP4）已接入设置面板');
 
 /* ④ 全局聚合进度 */
-ck(/struct Tracker/.test(rs) && /set_route\(route, done_frames\)/.test(rs),
+ck(/struct Tracker/.test(rs) && /set_route\(route, (?:progress_base \+ )?done_frames\)/.test(rs),
   '各路进度由 Tracker 汇总，百分比不会乱跳');
 ck(/app\.emit\("render-progress"/.test(rs), '进度事件仍发到 render-progress');
 ck(/eta_sec/.test(rs) && /speed/.test(rs), '进度带实测速度与剩余时间');
@@ -65,6 +65,18 @@ ck([ws, exp, seq].every((s) => s.includes('RenderBar')), '顶栏 / 导出 / 序�
 ck(/fs_read_sources/.test(lib) && /fsReadSources/.test(tauri) && /fsReadSources\(root\)/.test(compile),
   '工程源码一次批量预读，已注册并接入 esbuild onLoad');
 ck(/requestCompile/.test(ws), '自动保存的连续重编译被合并');
+
+/* ⑤.1 1.4.0 新能力：断点续渲 / 工程密码 / 一次装载 / 并行导入 */
+const sec = read('src-tauri/src/commands/security.rs');
+const proj = read('src-tauri/src/commands/project.rs');
+ck(/struct JobManifest/.test(rs) && /fn render_probe/.test(rs) && /resume: resumeOn/.test(exp),
+  '断点续渲：检查点落盘 + 导出弹窗可续渲');
+ck(/fn sha256/.test(sec) && /lock_verify/.test(lib) && /lockVerify/.test(tauri) && /UnlockDialog/.test(read('src/App.tsx')),
+  '工程密码：本地摘要 + 打开工程验密');
+ck(/project_bundle/.test(lib) && /projectBundle/.test(tauri) && /primeProjectSources/.test(ws),
+  '打开工程一次装载（meta + 源码 + 索引）');
+ck(/project-import-progress/.test(proj) && /step_by\(workers\)/.test(proj) && /pickOpenFile/.test(read('src/ui/Welcome.tsx')),
+  '工程包并行解压 + 导入进度 + 打开文件对话框');
 
 /* ⑥ MCP 工具表是手写原始字符串，JSON 写错 = AI 一连上就报错 */
 const m = mcp.match(/const TOOLS: &str = r#"([\s\S]*?)"#;/);

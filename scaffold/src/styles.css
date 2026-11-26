@@ -865,6 +865,8 @@ body.col-resizing .preview-wrap, body.row-resizing .preview-wrap { transition: n
 .modal h3 { margin: 0 0 14px; font-size: 15.5px; }
 .form-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .form-row label { width: 84px; color: var(--txt2); font-size: 12.5px; flex: none; }
+/* 开关行本身也是 label：不能再吃左侧 84px 固定宽度，否则说明文字被压成三行 */
+.form-row label.switch-row { width: auto; flex: 1 1 auto; min-width: 0; }
 .form-row .grow { flex: 1; }
 .progress-track { height: 8px; background: var(--field); border-radius: 4px; overflow: hidden; margin: 10px 0; border: 1px solid var(--line); }
 .progress-track > div { height: 100%; background: var(--grad); transition: width .2s var(--ease); }
@@ -1398,3 +1400,100 @@ html[data-theme="dark"] .rb-seg-label { color: #fff; }
 }
 html[data-theme="dark"] .doctor-item.ok { background: rgba(35, 165, 90, .09); }
 html[data-theme="dark"] .doctor-item.bad { background: rgba(229, 72, 77, .10); }
+
+/* ---------- 1.4.0：工程密码 / 断点续渲 / 自动补全 ---------- */
+
+/* 解锁屏：独立于普通弹窗，盖住欢迎页但保留氛围背景 */
+.unlock-screen {
+  position: fixed; inset: 0; z-index: 90;
+  display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(14px);
+  animation: fade .18s var(--ease) both;
+}
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+.unlock-card {
+  width: 372px; padding: 26px 26px 20px; border-radius: 18px;
+  background: var(--panel); border: 1px solid var(--line2);
+  box-shadow: var(--shadow-3);
+  display: flex; flex-direction: column; gap: 10px;
+  animation: pop .22s var(--ease) both;
+}
+.unlock-icon {
+  width: 52px; height: 52px; border-radius: 16px; align-self: center;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--brand); background: var(--brand-sub, rgba(31,111,235,.10));
+  border: 1px solid color-mix(in srgb, var(--brand) 24%, transparent);
+}
+.unlock-title { font-size: 17px; font-weight: 650; text-align: center; color: var(--txt); margin-top: 2px; }
+.unlock-sub { font-size: 12px; color: var(--txt3); text-align: center; line-height: 1.6; margin-bottom: 4px; }
+.unlock-input { padding-right: 58px; }
+.unlock-input.bad { border-color: var(--danger); box-shadow: 0 0 0 3px rgba(229,72,77,.12); }
+.unlock-pw { position: relative; }
+.unlock-eye {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  border: 0; background: transparent; color: var(--txt3);
+  font-size: 11.5px; cursor: pointer; padding: 4px;
+}
+.unlock-eye:hover { color: var(--brand); }
+.unlock-err { font-size: 12px; color: var(--danger); line-height: 1.5; }
+.unlock-hint {
+  font-size: 11.5px; color: var(--txt3); background: var(--panel2);
+  border: 1px dashed var(--line2); border-radius: 8px; padding: 7px 9px;
+}
+.unlock-actions { display: flex; gap: 10px; margin-top: 8px; }
+.unlock-actions .btn { flex: 1; justify-content: center; }
+.unlock-foot { font-size: 10.5px; color: var(--txt3); text-align: center; margin-top: 2px; }
+
+.dialog-hint { font-size: 11px; color: var(--txt3); margin-top: 7px; line-height: 1.5; }
+
+/* 设置面板：工程密码 */
+.sec-label { display: flex; align-items: center; gap: 6px; }
+.sec-status { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--txt2); margin: 4px 0 2px; }
+.sec-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--txt3); flex: none; }
+.sec-dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(35,165,90,.14); }
+.sec-chip {
+  font-size: 9.5px; color: var(--ok); background: var(--ok-sub);
+  padding: 2px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+}
+.sec-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.pw-form {
+  margin-top: 10px; padding: 11px; border-radius: 11px;
+  border: 1px dashed var(--line2); background: var(--panel2);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.pw-form-title { font-size: 12.5px; font-weight: 600; color: var(--txt); }
+.pw-rules { font-size: 10.5px; color: var(--txt3); line-height: 1.6; }
+.pw-form .dialog-input { font-size: 12.5px; padding: 8px 10px; }
+.pw-meter { display: flex; align-items: center; gap: 4px; }
+.pw-meter i { flex: 1; height: 5px; border-radius: 3px; background: var(--line2); transition: background .2s var(--ease); }
+.pw-meter i.on.s1 { background: var(--danger); }
+.pw-meter i.on.s2 { background: #d9912a; }
+.pw-meter i.on.s3 { background: var(--ok); }
+.pw-meter i.on.s4 { background: var(--brand); }
+.pw-meter span { font-size: 10px; color: var(--txt3); min-width: 28px; text-align: right; }
+.pw-checks { display: flex; gap: 10px; font-size: 10px; color: var(--txt3); }
+.pw-checks .ok { color: var(--ok); }
+.pw-msg { font-size: 11px; line-height: 1.5; }
+.pw-msg.ok { color: var(--ok); }
+.pw-msg.bad { color: var(--danger); }
+.pw-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* 导出弹窗：断点提示 */
+.resume-box {
+  margin: 2px 0 14px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--brand) 26%, var(--line));
+  background: color-mix(in srgb, var(--brand) 7%, var(--panel));
+  display: flex; flex-direction: column; gap: 7px;
+}
+.resume-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--txt2); }
+.resume-badge {
+  font-size: 9.5px; font-weight: 600; color: var(--brand);
+  background: var(--brand-sub, rgba(31,111,235,.10));
+  border: 1px solid color-mix(in srgb, var(--brand) 30%, transparent);
+  border-radius: 5px; padding: 2px 6px; letter-spacing: .5px;
+}
+.resume-check { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; color: var(--txt); cursor: pointer; }
+.resume-check input { width: 14px; height: 14px; margin-top: 2px; accent-color: var(--brand); }
+.resume-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--txt3); }
+

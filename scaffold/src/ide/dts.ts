@@ -1,4 +1,5 @@
 import * as monaco from 'monaco-editor';
+import { registerTempusCompletions } from './completions';
 import reactDts from '../typelib/react.dts.txt?raw';
 import csstypeDts from '../typelib/csstype.dts.txt?raw';
 
@@ -29,8 +30,17 @@ export function defineTempusTheme(): void {
       { token: 'delimiter', foreground: '6b7a8c' },
       { token: 'operator', foreground: '46617f' },
       { token: 'tag', foreground: '1f6feb' },
+      { token: 'tag.id', foreground: '7a4fd0' },
+      { token: 'tag.class', foreground: '157a5b' },
+      { token: 'meta.tag', foreground: '1f6feb' },
       { token: 'attribute.name', foreground: '7a4fd0' },
       { token: 'attribute.value', foreground: '157a5b' },
+      { token: 'string.escape', foreground: 'b05a12' },
+      { token: 'constant', foreground: '0b62f4' },
+      { token: 'entity.name.type', foreground: '0b62f4' },
+      { token: 'markup.heading', foreground: '1f6feb', fontStyle: 'bold' },
+      { token: 'markup.bold', fontStyle: 'bold' },
+      { token: 'markup.italic', fontStyle: 'italic' },
       { token: 'variable', foreground: '1e3348' },
       { token: 'variable.predefined', foreground: '0b62f4' }
     ],
@@ -78,8 +88,17 @@ export function defineTempusTheme(): void {
       { token: 'delimiter', foreground: '8b96a8' },
       { token: 'operator', foreground: 'a9b6c8' },
       { token: 'tag', foreground: '6aa1ff' },
+      { token: 'tag.id', foreground: 'c8a0ff' },
+      { token: 'tag.class', foreground: '7fd1a8' },
+      { token: 'meta.tag', foreground: '6aa1ff' },
       { token: 'attribute.name', foreground: 'c8a0ff' },
       { token: 'attribute.value', foreground: '7fd1a8' },
+      { token: 'string.escape', foreground: 'e0a54a' },
+      { token: 'constant', foreground: '7fb0ff' },
+      { token: 'entity.name.type', foreground: '7fb0ff' },
+      { token: 'markup.heading', foreground: '6aa1ff', fontStyle: 'bold' },
+      { token: 'markup.bold', fontStyle: 'bold' },
+      { token: 'markup.italic', fontStyle: 'italic' },
       { token: 'variable', foreground: 'd7e0ee' },
       { token: 'variable.predefined', foreground: '7fb0ff' }
     ],
@@ -328,8 +347,12 @@ export function setupMonacoTypes(): void {
   defineTempusTheme();
   if (inited) return;
   inited = true;
+  registerTempusCompletions();
 
   const ts = monaco.languages.typescript;
+  // 让每个 model 都参与语言服务：跨文件的补全 / 自动导入才稳定
+  ts.typescriptDefaults.setEagerModelSync(true);
+  ts.javascriptDefaults.setEagerModelSync(true);
   ts.typescriptDefaults.setCompilerOptions({
     target: ts.ScriptTarget.ES2020,
     module: ts.ModuleKind.ESNext,

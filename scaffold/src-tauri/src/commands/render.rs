@@ -1,7 +1,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tungstenite::{WebSocket, stream::MaybeTlsStream};
 
 use crate::commands::project::{find_browser, find_ffmpeg};
+use crate::commands::security::sha256_hex;
 use crate::AppState;
 
 #[derive(Deserialize, Clone)]
@@ -31,6 +32,9 @@ pub struct RenderReq {
     /** 极速截图：JPEG 高质量代替 PNG，帧传输/解码开销大幅下降；false 走无损 PNG */
     #[serde(rename = "fastFrames", default)]
     pub fast_frames: Option<bool>,
+    /** 断点重续：true（默认）= 复用上次未完成的分段与帧；false = 清掉重渲 */
+    #[serde(default)]
+    pub resume: Option<bool>,
     /** 内部用：本次只渲染 [start, end) 帧（并行分段时由后端自己填） */
     #[serde(skip)]
     pub range: Option<(u32, u32)>,
@@ -93,16 +97,20 @@ struct Tracker {
     start: Instant,
     last_emit: Mutex<Instant>,
     out_path: String,
+    /** 这一趟开始时已恢复的帧数（续渲时 > 0） */
+    initial: u32,
 }
 
 impl Tracker {
-    fn new(app: AppHandle, total: u32, spans: Vec<u32>, out_path: String) -> Arc<Self> {
+    fn new(app: AppHandle, total: u32, spans: Vec<u32>, out_path: String, initial: Vec<u32>) -> Arc<Self> {
         let routes = spans.len() as u32;
-        let parts = spans.iter().map(|_| Arc::new(AtomicU32::new(0))).collect();
+        let restored: u32 = initial.iter().sum();
+        let parts = spans.iter().zip(initial.iter()).map(|(_, d)| Arc::new(AtomicU32::new(*d))).collect();
         Arc::new(Self {
             app, total, routes, parts, spans, start: Instant::now(),
             last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)),
             out_path,
+            initial: restored,
         })
     }
 
@@ -121,7 +129,10 @@ impl Tracker {
         }
         let frame: u32 = self.parts.iter().map(|a| a.load(Ordering::Relaxed)).sum();
         let elapsed = self.start.elapsed().as_secs_f64();
-        let speed = if elapsed > 0.4 && frame > 0 { Some(frame as f64 / elapsed) } else { None };
+        // 恢复断点时 parts 里已经带着上次的进度：速度只按「这一趟真正渲了多少帧」算，
+        // 否则续渲一开始就显示一个虚高的几十帧每秒
+        let processed = frame.saturating_sub(self.initial);
+        let speed = if elapsed > 0.4 && processed > 0 { Some(processed as f64 / elapsed) } else { None };
         let eta_sec = speed
             .filter(|s| *s > 0.05 && done == false && frame < self.total)
             .map(|s| (self.total.saturating_sub(frame)) as f64 / s);
@@ -173,10 +184,10 @@ fn next_seq() -> u64 {
 fn auto_routes(total: u32, requested: Option<u32>) -> u32 {
     let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
     let want = requested.unwrap_or_else(|| {
-        if cores >= 8 { (cores / 2).clamp(2, 4) } else if cores >= 4 { 2 } else { 1 }
+        if cores >= 16 { 6 } else if cores >= 8 { 4 } else if cores >= 4 { 2 } else { 1 }
     });
-    // 太短的片子不值得开多个浏览器：每段至少约 24 帧
-    let useful = (total / 24).max(1);
+    // 太短的片子不值得开多个浏览器：每段至少约 20 帧
+    let useful = (total / 20).max(1);
     want.clamp(1, 8).min(useful).min(total.max(1))
 }
 
@@ -282,9 +293,15 @@ impl Cdp {
      * JPEG q95 体积约 1/6，画质在 CRF 20 的成片里看不出差别。 */
     fn screenshot(&mut self, jpeg: bool) -> Result<Vec<u8>, String> {
         let params = if jpeg {
-            serde_json::json!({ "format": "jpeg", "quality": 95, "optimizeForSpeed": true })
+            serde_json::json!({
+                "format": "jpeg", "quality": 92, "optimizeForSpeed": true,
+                "fromSurface": true, "captureBeyondViewport": false
+            })
         } else {
-            serde_json::json!({ "format": "png", "optimizeForSpeed": true })
+            serde_json::json!({
+                "format": "png", "optimizeForSpeed": true,
+                "fromSurface": true, "captureBeyondViewport": false
+            })
         };
         let r = self.send("Page.captureScreenshot", params)?;
         let b64 = r
@@ -309,6 +326,102 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/* ---------- 导出素材表 ----------
+ *
+ * 预览 iframe 用父窗口的 blob: URL，但导出跑在独立的无头 Edge（file:// 页面），
+ * blob: 在这里不存在。旧版导出文档没注入素材表，staticFile('assets/x.png')
+ * 会原样返回相对路径，图片/视频/字体在成片里全部丢失。
+ *
+ * 这里在写 page.html 前统一注入「相对路径 → file:///绝对路径」，
+ * UI 导出、序列器、MCP 渲染、自检都走同一条路；浏览器加
+ * --allow-file-access-from-files 放行本地文件。 */
+
+const EXPORT_MEDIA_EXT: &[&str] = &[
+    "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "weba", "aiff", "aif",
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg",
+    "mp4", "webm", "woff", "woff2", "ttf", "otf",
+];
+
+fn media_ext_ok(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    EXPORT_MEDIA_EXT.contains(&ext.as_str())
+}
+
+fn file_url(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    if !s.starts_with('/') { s.insert(0, '/'); }
+    let mut out = String::from("file://");
+    for b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(*b, b'/' | b':' | b'-' | b'_' | b'.' | b'~');
+        if keep { out.push(*b as char); }
+        else { out.push_str(&format!("%{:02X}", b)); }
+    }
+    out
+}
+
+fn collect_media(root: &Path, dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
+    if depth > 4 || out.len() >= 80 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+    for e in rd.flatten() {
+        if out.len() >= 80 { return; }
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if name.starts_with('.') || matches!(name.as_str(),
+                "node_modules" | "out" | "dist" | "target" | "src-tauri" | "public") { continue; }
+            collect_media(root, &p, depth + 1, out);
+            continue;
+        }
+        if !media_ext_ok(&name) { continue; }
+        if e.metadata().map(|m| m.len()).unwrap_or(0) > 64 * 1024 * 1024 { continue; }
+        let Ok(rel) = p.strip_prefix(root) else { continue; };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        out.push((rel, file_url(&p)));
+    }
+}
+
+fn export_media_table(project_dir: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if project_dir.trim().is_empty() { return map; }
+    let root = PathBuf::from(project_dir);
+    if !root.is_dir() { return map; }
+    let mut found = Vec::new();
+    collect_media(&root, &root, 0, &mut found);
+    for (rel, url) in found {
+        map.insert(rel, serde_json::Value::String(url));
+    }
+    map
+}
+
+fn strip_media_scripts(html: &mut String) {
+    const MARK: &str = "<script>window.__MEDIA=";
+    loop {
+        let Some(start) = html.find(MARK) else { break; };
+        let Some(rel_end) = html[start..].find("</script>") else { break; };
+        let end = start + rel_end + "</script>".len();
+        html.replace_range(start..end, "");
+    }
+}
+
+fn inject_media_table(html: &str, project_dir: &str) -> String {
+    let table = export_media_table(project_dir);
+    if table.is_empty() { return html.to_string(); }
+    let mut doc = html.to_string();
+    strip_media_scripts(&mut doc);
+    let script = format!(
+        "<script>window.__MEDIA={};</script>",
+        serde_json::Value::Object(table)
+    );
+    if let Some(pos) = doc.find("<script") {
+        doc.insert_str(pos, &script);
+    } else {
+        doc.push_str(&script);
+    }
+    doc
+}
+
+
 #[tauri::command]
 pub async fn render_export(app: AppHandle, state: tauri::State<'_, AppState>, req: RenderReq) -> Result<String, String> {
     let cancel = Arc::clone(&state.render_cancel);
@@ -324,6 +437,140 @@ pub fn render_export_sync(app: AppHandle, req: RenderReq) -> Result<String, Stri
     render_dispatch(app, &cancel, req)
 }
 
+/* ---------- 断点续渲：帧级检查点 ----------
+ *
+ * 一次导出 = 若干分段；每段渲染成独立的 mp4「零件」。每渲染完一段就把
+ * 「这一段的帧进度 + 已落盘零件」写进工程里的 .tempus/render-jobs/<key>/job.json。
+ * 取消、崩溃、关机之后再点导出，已完成的分段直接复用，未完成的从断点帧续上。
+ * key 里带 html 指纹 / 画幅 / 帧率 / 帧数 / CRF / 截图模式 / 并行路数：
+ * 任何一项变了就是另一条片子，不会拿旧断点拼错。 */
+fn job_root(project_dir: &str) -> PathBuf {
+    PathBuf::from(project_dir).join(".tempus").join("render-jobs")
+}
+
+fn job_key(html: &str, comp: &Comp, crf: u32, fast: bool, routes: u32) -> String {
+    let seed = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        sha256_hex(html), comp.id, comp.width, comp.height, comp.fps,
+        comp.duration_in_frames, crf, fast, routes
+    );
+    let h = sha256_hex(&seed);
+    format!("{}-{}-{}", &h[..16], comp.duration_in_frames, routes)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobSeg {
+    start: u32,
+    end: u32,
+    done: u32,
+    parts: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobManifest {
+    key: String,
+    total: u32,
+    routes: u32,
+    crf: u32,
+    fast: bool,
+    out_path: String,
+    created: u64,
+    updated: u64,
+    segs: Vec<JobSeg>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn load_job(dir: &Path) -> Option<JobManifest> {
+    let text = std::fs::read_to_string(dir.join("job.json")).ok()?;
+    serde_json::from_str::<JobManifest>(&text).ok()
+}
+
+fn save_job(dir: &Path, m: &JobManifest) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("job.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(m).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("job.json")).map_err(|e| e.to_string())
+}
+
+/* 已落盘的帧才算数：零件文件不存在 / 是 0 字节，就把该段进度归零重来 */
+fn sanitize_job(dir: &Path, m: &mut JobManifest) {
+    for s in &mut m.segs {
+        if s.done == 0 {
+            // 没落盘的进度一律不算，旧零件也清掉，避免拼进半截片段
+            s.parts.clear();
+            continue;
+        }
+        let ok = s.parts.last().map(|p| {
+            let f = dir.join(p);
+            std::fs::metadata(&f).map(|x| x.len() > 0).unwrap_or(false)
+        }).unwrap_or(false);
+        if !ok {
+            s.done = 0;
+            s.parts.clear();
+        }
+        // 零件路径只允许是 job 目录内的纯文件名
+        s.parts.retain(|p| !p.contains('/') && !p.contains('\\') && !p.contains(".."));
+    }
+}
+
+fn job_done(m: &JobManifest) -> u32 {
+    m.segs.iter().map(|s| s.done).sum()
+}
+
+#[derive(Serialize)]
+pub struct ResumeInfo {
+    pub key: String,
+    pub done: u32,
+    pub total: u32,
+    pub routes: u32,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: u64,
+    #[serde(rename = "outPath")]
+    pub out_path: String,
+}
+
+#[tauri::command]
+pub fn render_probe(
+    project_dir: String, html: String, comp: Comp, crf: u32,
+    fast_frames: Option<bool>, parallel: Option<u32>,
+) -> Option<ResumeInfo> {
+    let total = comp.duration_in_frames.max(1);
+    let routes = auto_routes(total, parallel);
+    let fast = fast_frames.unwrap_or(true);
+    let key = job_key(&html, &comp, crf, fast, routes);
+    let dir = job_root(&project_dir).join(&key);
+    let mut m = load_job(&dir)?;
+    sanitize_job(&dir, &mut m);
+    let done = job_done(&m);
+    if done == 0 { return None; }
+    Some(ResumeInfo {
+        key,
+        done,
+        total,
+        routes,
+        updated_at: m.updated,
+        out_path: m.out_path,
+    })
+}
+
+#[tauri::command]
+pub fn render_discard(
+    project_dir: String, html: String, comp: Comp, crf: u32,
+    fast_frames: Option<bool>, parallel: Option<u32>,
+) -> Result<(), String> {
+    let total = comp.duration_in_frames.max(1);
+    let routes = auto_routes(total, parallel);
+    let key = job_key(&html, &comp, crf, fast_frames.unwrap_or(true), routes);
+    let dir = job_root(&project_dir).join(&key);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /* 串行 vs 并行：并行时把帧区间等分，每段开一个无头浏览器 + 一条 ffmpeg，
  * 各自渲成无声片段，最后统一 concat（音频在这时一次性混进去）。
  * 不传 parallel 时按 CPU 核数自动开并行 —— 这是默认路径，MCP / 序列器都吃到。 */
@@ -332,6 +579,7 @@ fn render_dispatch(app: AppHandle, cancel: &Arc<AtomicBool>, req: RenderReq) -> 
     let total = req.comp.duration_in_frames.max(1);
     let n = auto_routes(total, req.parallel);
     let cores = std::thread::available_parallelism().map(|x| x.get() as u32).unwrap_or(4);
+    let fast = req.fast_frames.unwrap_or(true);
 
     let out_path = if req.out_path.trim().is_empty() {
         PathBuf::from(&req.project_dir).join("out").join(format!("{}.mp4", req.comp.id))
@@ -349,75 +597,154 @@ fn render_dispatch(app: AppHandle, cancel: &Arc<AtomicBool>, req: RenderReq) -> 
         .collect();
     let spans: Vec<u32> = bounds.iter().map(|(s, e)| e - s).collect();
     let routes = spans.len() as u32;
-    let tracker = Tracker::new(app.clone(), total, spans.clone(), out_str.clone());
-    let audio = req.audio_path.clone().filter(|p| !p.trim().is_empty());
-    let stage = if routes > 1 { format!("并行渲染 · {} 路", routes) } else { "逐帧渲染".into() };
+
+    let key = job_key(&req.html, &req.comp, req.crf, fast, routes);
+    let job_dir = job_root(&req.project_dir).join(&key);
+    if req.resume.unwrap_or(true) {
+        std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_dir_all(&job_dir);
+        std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
+    }
+
+    let mut manifest = load_job(&job_dir).filter(|m| {
+        m.segs.len() == bounds.len() && m.segs.iter().zip(bounds.iter())
+            .all(|(s, b)| s.start == b.0 && s.end == b.1)
+    });
+    if manifest.is_none() {
+        manifest = Some(JobManifest {
+            key: key.clone(),
+            total,
+            routes,
+            crf: req.crf,
+            fast,
+            out_path: out_str.clone(),
+            created: unix_now(),
+            updated: unix_now(),
+            segs: bounds.iter().map(|(s, e)| JobSeg {
+                start: *s, end: *e, done: 0, parts: Vec::new(),
+            }).collect(),
+        });
+    }
+    let mut mf = manifest.unwrap();
+    sanitize_job(&job_dir, &mut mf);
+    mf.updated = unix_now();
+    mf.out_path = out_str.clone();
+    let _ = save_job(&job_dir, &mf);
+
+    let initial: Vec<u32> = mf.segs.iter().map(|s| s.done).collect();
+    let resumed: u32 = initial.iter().sum();
+    let tracker = Tracker::new(app.clone(), total, spans.clone(), out_str.clone(), initial.clone());
+    let stage = if resumed > 0 {
+        format!("继续渲染 · 已恢复 {}/{} 帧", resumed, total)
+    } else if routes > 1 {
+        format!("并行渲染 · {} 路", routes)
+    } else {
+        "逐帧渲染".into()
+    };
     tracker.emit(&stage, true, false, None);
 
-    /* 单路且无音频：直接渲到最终文件，省掉一次 concat */
-    if routes == 1 && audio.is_none() {
-        let mut solo = req.clone();
-        solo.range = Some((0, total));
-        solo.parallel = Some(1);
-        let res = render_blocking(cancel.as_ref(), solo, Arc::clone(&tracker), 0);
-        return match res {
-            Ok(p) => { tracker.emit("完成", true, true, None); Ok(p) }
-            Err(e) => { tracker.emit("失败", true, true, Some(e.clone())); Err(e) }
-        };
-    }
+    let pending: Vec<(usize, u32, u32, u32, String)> = mf.segs.iter().enumerate()
+        .filter(|(_, s)| s.done < s.end - s.start)
+        .map(|(i, s)| {
+            let from = s.start + s.done;
+            (i, from, s.end, s.done, format!("seg{}-p{}.mp4", i, s.parts.len()))
+        })
+        .collect();
 
-    let work = std::env::temp_dir().join(format!("tempus-par-{}-{}-{}", std::process::id(), total, next_seq()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-
-    let mut handles = Vec::new();
-    for (i, (s, e)) in bounds.iter().enumerate() {
-        let mut r = req.clone();
-        r.range = Some((*s, *e));
-        r.parallel = Some(1);
-        r.audio_path = None;              // 音频统一在 concat 阶段混
-        r.enc_threads = if routes > 1 { Some((cores / routes).max(1)) } else { None };
-        r.out_path = work.join(format!("seg{}.mp4", i)).to_string_lossy().to_string();
-        let c2 = Arc::clone(cancel);
-        let t2 = Arc::clone(&tracker);
-        handles.push(std::thread::spawn(move || {
-            render_blocking(c2.as_ref(), r, t2, i as u32)
-        }));
-    }
-
-    let mut first_err: Option<String> = None;
-    for h in handles {
-        match h.join() {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => { if first_err.is_none() { first_err = Some(e); } }
-            Err(_) => { if first_err.is_none() { first_err = Some("并行渲染线程崩溃".into()); } }
+    if !pending.is_empty() {
+        let mut handles = Vec::new();
+        for (i, from, end, base, part_name) in pending {
+            let mut r = req.clone();
+            r.range = Some((from, end));
+            r.parallel = Some(1);
+            r.audio_path = None;              // 音频统一在 concat 阶段混
+            r.resume = Some(false);
+            r.enc_threads = if routes > 1 { Some((cores / routes).max(1)) } else { None };
+            r.out_path = job_dir.join(&part_name).to_string_lossy().to_string();
+            let c2 = Arc::clone(cancel);
+            let t2 = Arc::clone(&tracker);
+            let part_for_result = part_name.clone();
+            handles.push((i, part_for_result, std::thread::spawn(move || {
+                render_blocking(c2.as_ref(), r, t2, i as u32, base)
+            })));
         }
-    }
-    if let Some(e) = first_err {
-        let _ = std::fs::remove_dir_all(&work);
-        tracker.emit("失败", true, true, Some(e.clone()));
-        return Err(e);
+
+        let mut first_err: Option<String> = None;
+        let mut cancelled = false;
+        for (idx, part, h) in handles {
+            match h.join() {
+                Ok(Ok(out)) => {
+                    let part_path = job_dir.join(&part);
+                    let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                    if out.cancelled {
+                        cancelled = true;
+                        if out.frames > 0 && size > 0 {
+                            let s = &mut mf.segs[idx];
+                            s.parts.push(part.clone());
+                            s.done = (s.done + out.frames).min(s.end - s.start);
+                        }
+                    } else if size > 0 {
+                        let s = &mut mf.segs[idx];
+                        s.parts.push(part.clone());
+                        s.done = s.end - s.start;
+                    } else if first_err.is_none() {
+                        first_err = Some("分段渲染完成但产物是 0 字节".into());
+                    }
+                }
+                Ok(Err(e)) => { if first_err.is_none() { first_err = Some(e); } }
+                Err(_) => { if first_err.is_none() { first_err = Some("并行渲染线程崩溃".into()); } }
+            }
+            mf.updated = unix_now();
+            let _ = save_job(&job_dir, &mf);
+        }
+        if cancelled {
+            mf.updated = unix_now();
+            let _ = save_job(&job_dir, &mf);
+            tracker.emit("已取消 · 断点已保存", true, false, None);
+            return Err("已取消（断点已保存，下次导出会接着渲）".into());
+        }
+        if let Some(e) = first_err {
+            mf.updated = unix_now();
+            let _ = save_job(&job_dir, &mf);
+            tracker.emit("失败", true, true, Some(e.clone()));
+            return Err(e);
+        }
     }
 
     tracker.emit("拼接片段", true, false, None);
-
-    let ordered: Vec<String> = (0..bounds.len())
-        .map(|i| work.join(format!("seg{}.mp4", i)).to_string_lossy().to_string())
-        .filter(|p| PathBuf::from(p).exists())
-        .collect();
+    let mut ordered: Vec<String> = Vec::new();
+    for s in &mf.segs {
+        for p in &s.parts {
+            let full = job_dir.join(p);
+            if std::fs::metadata(&full).map(|m| m.len() > 0).unwrap_or(false) {
+                ordered.push(full.to_string_lossy().to_string());
+            }
+        }
+    }
     if ordered.is_empty() {
-        let _ = std::fs::remove_dir_all(&work);
-        let e = "没有产出任何片段".to_string();
-        tracker.emit("失败", true, true, Some(e.clone()));
-        return Err(e);
+        tracker.emit("失败", true, true, Some("没有产出任何片段".into()));
+        return Err("没有产出任何片段".into());
     }
-
+    let audio = req.audio_path.clone().filter(|p| !p.trim().is_empty());
     let res = video_concat(ordered, out_str.clone(), audio);
-    let _ = std::fs::remove_dir_all(&work);
     match res {
-        Ok(()) => { tracker.emit("完成", true, true, None); Ok(out_str) }
-        Err(e) => { tracker.emit("失败", true, true, Some(e.clone())); Err(e) }
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            tracker.emit("完成", true, true, None);
+            Ok(out_str)
+        }
+        Err(e) => {
+            let _ = save_job(&job_dir, &mf);
+            tracker.emit("失败", true, true, Some(e.clone()));
+            Err(e)
+        }
     }
+}
+
+struct RangeOut {
+    cancelled: bool,
+    frames: u32,
 }
 
 fn render_blocking(
@@ -425,7 +752,8 @@ fn render_blocking(
     req: RenderReq,
     tracker: Arc<Tracker>,
     route: u32,
-) -> Result<String, String> {
+    progress_base: u32,
+) -> Result<RangeOut, String> {
     let total = req.comp.duration_in_frames.max(1);
     let (f_start, f_end) = req.range.unwrap_or((0, total));
     let span = f_end.saturating_sub(f_start).max(1);
@@ -450,7 +778,7 @@ fn render_blocking(
     let _ = std::fs::remove_dir_all(&session);
     std::fs::create_dir_all(&session).map_err(|e| e.to_string())?;
     let page = session.join("page.html");
-    std::fs::write(&page, &req.html).map_err(|e| e.to_string())?;
+    std::fs::write(&page, inject_media_table(&req.html, &req.project_dir)).map_err(|e| e.to_string())?;
     let profile = session.join("profile");
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
 
@@ -460,15 +788,34 @@ fn render_blocking(
             "--headless=new",
             "--disable-gpu",
             "--no-first-run",
+            "--no-default-browser-check",
             "--disable-extensions",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-component-update",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion,Translate,BackForwardCache,MediaRouter,OptimizationHints,AutofillServerCommunication",
+            "--force-color-profile=srgb",
+            "--mute-audio",
             "--hide-scrollbars",
             "--force-device-scale-factor=1",
+            /* 导出页在 file:// 下，素材表指向 file:/// 绝对路径；
+             * 不加这个开关 Chromium 会把跨目录本地文件当越权资源拒绝。 */
+            "--allow-file-access-from-files",
+            /* 新版 Chromium 默认拒绝带 Origin 的 CDP WebSocket；WebView 侧连自己的调试端口必须放行 */
+            "--remote-allow-origins=*",
             &format!("--remote-debugging-port={}", port),
             &format!("--user-data-dir={}", profile.to_string_lossy()),
             // 视口一开始就设成画幅尺寸，避免首帧按默认 800×600 布局后再被拉伸
             &format!("--window-size={},{}", req.comp.width, req.comp.height),
             "about:blank",
         ])
+        /* WebView2 的调试参数会经环境变量继承给子进程；若不剥掉，
+         * 渲染 Edge 会被强制占用别的调试端口，应用这边永远等不到 DevTools。 */
+        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -480,13 +827,13 @@ fn render_blocking(
         let _ = std::fs::remove_dir_all(&session);
     };
 
-    let result = (|| -> Result<String, String> {
+    let result = (|| -> Result<RangeOut, String> {
         // 等 DevTools 就绪
         let http_base = format!("http://127.0.0.1:{}", port);
         let mut ws_url = None;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if cancel.load(Ordering::SeqCst) { return Err("已取消".into()); }
+            if cancel.load(Ordering::SeqCst) { return Ok(RangeOut { cancelled: true, frames: 0 }); }
             if let Ok(body) = mini_get(&format!("{}/json/list", http_base)) {
                 if let Ok(list) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(pages) = list.as_array() {
@@ -502,7 +849,7 @@ fn render_blocking(
                 }
                 if ws_url.is_some() { break; }
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(120));
         }
         let ws_url = ws_url.ok_or_else(|| "浏览器 DevTools 未就绪（headless 模式可能不被支持，请更新 Edge）".to_string())?;
 
@@ -521,12 +868,13 @@ fn render_blocking(
         cdp.send("Page.navigate", serde_json::json!({ "url": page_url }))?;
 
         // 等待渲染层就绪
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(12);
         loop {
+            if cancel.load(Ordering::SeqCst) { return Ok(RangeOut { cancelled: true, frames: 0 }); }
             if Instant::now() > deadline { return Err("渲染页加载超时".into()); }
             let v = cdp.eval("window.__ready === true")?;
             if v == serde_json::json!(true) { break; }
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         // ffmpeg 管道
@@ -545,23 +893,17 @@ fn render_blocking(
         }
         let enc = pick_encoder(&ffmpeg);
         args.extend(encoder_args(enc, req.crf));
-        // 软件编码器在并行多路时限制线程，避免 n 路 × 全核超订
         if let Some(t) = req.enc_threads.filter(|_| enc != Encoder::MediaFoundation) {
             args.extend(["-threads".into(), t.to_string()]);
         }
         if has_audio {
-            // 音频长度由前端按总时长生成；-af apad 给它补静音，配合 -shortest
-            // 保证「音频短不截断画面、音频长不拖出黑屏尾巴」
             args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-af".into(), "apad".into()]);
         }
         args.extend(["-movflags".into(), "+faststart".into()]);
-        // 输出时长钉死在本段帧数上，音画都不会多出一截
         args.extend(["-t".into(), format!("{:.3}", span as f64 / req.comp.fps.max(1) as f64)]);
         if has_audio { args.push("-shortest".into()); }
         args.push(out_path.to_string_lossy().to_string());
 
-        /* stderr 必须读走：ffmpeg 输出多时不读会阻塞管道，
-         * 而且失败时只有把它的最后几行带回来，用户才知道到底哪儿错了。 */
         let mut ff = Command::new(&ffmpeg)
             .args(&args)
             .stdin(Stdio::piped())
@@ -579,71 +921,137 @@ fn render_blocking(
         });
 
         let mut cancelled = false;
+        let mut err_msg: Option<String> = None;
+        let mut done_frames: u32 = 0;
         for f in f_start..f_end {
             if cancel.load(Ordering::SeqCst) { cancelled = true; break; }
-            // seek 并确认同步完成
-            let seq = cdp.eval(&format!("(function(){{ window.__seek({}); return window.__seekSeq; }})()", f))?;
-            if seq.as_u64().is_none() {
-                return Err("渲染页 __seek 未生效".into());
-            }
-            let img = cdp.screenshot(jpeg)?;
-            ff_in.write_all(&img).map_err(|e| {
-                format!("写入 ffmpeg 管道失败（编码器很可能已退出：{}）。{}\n",
-                    e, "请在「设置 → 出片自检」里查看 ffmpeg 与编码器是否正常。")
-            })?;
-            let done_frames = f - f_start + 1;
-            // 每帧都更新自己的计数；事件由 Tracker 按 90ms 节流
-            tracker.set_route(route, done_frames);
+            let step = (|| -> Result<(), String> {
+                let seq = cdp.eval(&format!("(function(){{ window.__seek({}); return window.__seekSeq; }})()", f))?;
+                if seq.as_u64().is_none() { return Err("渲染页 __seek 未生效".into()); }
+                let img = cdp.screenshot(jpeg)?;
+                ff_in.write_all(&img).map_err(|e| {
+                    format!("写入 ffmpeg 管道失败（编码器很可能已退出：{}）。{}\n",
+                        e, "请在「设置 → 出片自检」里查看 ffmpeg 与编码器是否正常。")
+                })?;
+                Ok(())
+            })();
+            if let Err(e) = step { err_msg = Some(e); break; }
+            done_frames += 1;
+            tracker.set_route(route, progress_base + done_frames);
             tracker.emit("逐帧渲染", false, false, None);
         }
-        if !cancelled {
-            tracker.set_route(route, f_end - f_start);
-        }
+        tracker.set_route(route, progress_base + done_frames);
         tracker.emit("逐帧渲染", true, false, None);
         drop(ff_in);
+        if err_msg.is_some() {
+            let _ = kill_tree(&mut ff);
+        }
         let status = ff.wait().map_err(|e| e.to_string())?;
         let ff_err = err_reader.join().unwrap_or_default();
-        if cancelled {
+
+        if let Some(e) = err_msg {
             let _ = std::fs::remove_file(&out_path);
-            tracker.emit("已取消", true, false, None);
-            return Err("已取消".into());
+            return Err(e);
+        }
+        if cancelled {
+            let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            if status.success() && size > 0 {
+                return Ok(RangeOut { cancelled: true, frames: done_frames });
+            }
+            let _ = std::fs::remove_file(&out_path);
+            return Ok(RangeOut { cancelled: true, frames: 0 });
         }
         if !status.success() {
+            let _ = std::fs::remove_file(&out_path);
             return Err(format!("ffmpeg 编码失败：{}", error_tail(&ff_err, 700)));
         }
-        /* 成功退出不等于出了片：校验产物真的存在且非 0 字节 */
         let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
+            let _ = std::fs::remove_file(&out_path);
             return Err(format!("ffmpeg 未产出有效 MP4（文件为 0 字节）：{}", error_tail(&ff_err, 500)));
         }
-        Ok(out_path.to_string_lossy().to_string())
+        Ok(RangeOut { cancelled: false, frames: done_frames })
     })();
 
     cleanup(&mut browser_child);
     result
 }
 
+
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return false; };
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        // 最后一个块是 "0\r\n\r\n"，收到它说明 body 已完整
+        return body.ends_with(b"0\r\n\r\n") || body.ends_with(b"0\r\n");
+    }
+    if let Some(pos) = head.find("content-length:") {
+        let n: usize = head[pos + 15..]
+            .split("\r\n").next().unwrap_or("")
+            .trim().parse().unwrap_or(0);
+        return body.len() >= n;
+    }
+    false
+}
+
 fn mini_get(url: &str) -> Result<String, String> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     // 解析 http://host:port/path
     let rest = url.strip_prefix("http://").ok_or("仅支持 http")?;
     let (hostport, path) = rest.split_once('/').ok_or("URL 无路径")?;
     let mut stream = TcpStream::connect(hostport).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_read_timeout(Some(Duration::from_millis(900))).ok();
     write!(stream, "GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", path, hostport).map_err(|e| e.to_string())?;
-    let reader = BufReader::new(stream);
-    let mut body = String::new();
-    let mut in_body = false;
-    for line in reader.lines() {
-        let l = line.map_err(|e| e.to_string())?;
-        if in_body {
-            body.push_str(&l);
-        } else if l.is_empty() {
-            in_body = true;
+
+    /* 新版 Edge 的 DevTools HTTP 接口会忽略 Connection: close 并保持连接，
+     * read_to_end 会一直等到超时；这里自己判断响应是否已经收完整。 */
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if http_response_complete(&raw) { break; }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(body)
+    if raw.is_empty() { return Err("DevTools 没有返回内容".into()); }
+
+    /* Edge 的 DevTools HTTP 接口可能用 Transfer-Encoding: chunked 回包。
+     * 旧实现按行读 body，会把块长度（十六进制行）一起塞进 JSON，解析必失败，
+     * 表现就是“DevTools 未就绪”。这里按字节切头并正确解 chunk。 */
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => (&raw[..], &raw[..0]),
+    };
+    let head_text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let chunked = head_text.contains("transfer-encoding: chunked");
+    if !chunked {
+        return Ok(String::from_utf8_lossy(body).to_string());
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let line_end = match body[pos..].windows(2).position(|w| w == b"\r\n") {
+            Some(i) => pos + i,
+            None => break,
+        };
+        let size_text = String::from_utf8_lossy(&body[pos..line_end]).trim().to_string();
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("0").trim(), 16).unwrap_or(0);
+        pos = line_end + 2;
+        if size == 0 { break; }
+        let end = (pos + size).min(body.len());
+        out.extend_from_slice(&body[pos..end]);
+        pos = end + 2; // 跳过块尾 CRLF
+    }
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
 #[tauri::command]
@@ -729,6 +1137,7 @@ pub fn doctor(
                 audio_path: None,
                 parallel: Some(1),
                 fast_frames: Some(true),
+                resume: Some(false),
                 range: None,
                 enc_threads: None,
             };

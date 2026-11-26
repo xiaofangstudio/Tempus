@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { api, listen } from '../core/tauri';
-import { compileProject, buildDocumentCached } from '../core/compile';
+import { compileProject, buildDocumentCached, primeProjectSources, dropProjectSource, putProjectSource } from '../core/compile';
 import { buildMediaTable, AUDIO_EXT, MEDIA_EXT } from '../core/media';
 import { mixTimelineWav, bytesToBase64, type AudioClip } from '../core/audio';
 import type { ScopeFile } from './AudioScope';
@@ -12,7 +12,7 @@ import { QuickOpen } from '../ide/QuickOpen';
 import { NewFileDialog } from '../ide/NewFileDialog';
 import { Sequencer } from './Sequencer';
 import { MenuBar, type MenuGroup } from '../ide/MenuBar';
-import { askText, askAlert } from '../ui/dialog';
+import { askText, askAlert, askPassword } from '../ui/dialog';
 import { FramePicker } from '../ui/FramePicker';
 import { buildVisualFile, buildAudioFile, compIdFromPath } from '../core/newfile';
 import { Splitter, remember } from '../ui/Splitter';
@@ -79,6 +79,8 @@ const PaneSkeleton = ({ text }: { text: string }) => (
 
 export function Workspace({ projectDir, onExit }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null);
+  /* 打开工程时后端一次送来的文件索引：Ctrl+P 直接查表，不再逐目录 IPC */
+  const [fileIndex, setFileIndex] = useState<{ path: string; rel: string; name: string }[]>([]);
   const [srcDoc, setSrcDoc] = useState('');
   const [comps, setComps] = useState<CompInfo[]>([]);
   const [marks, setMarks] = useState<Mark[]>([]);
@@ -201,16 +203,23 @@ export function Workspace({ projectDir, onExit }: Props) {
   compsRef.current = comps;
   activeRef.current = activeComp;
 
-  /* 项目元信息 */
+  /* 项目元信息 + 全量源码 + 文件索引：一次 IPC 拿齐。
+   * 旧版这里先读 project.json，编译时再 fs_read_sources，Ctrl+P 又逐目录列一遍；
+   * 工程一深，打开就要多花几百毫秒。现在走后端 project_bundle。 */
   useEffect(() => {
     (async () => {
+      const t0 = performance.now();
       try {
-        const raw = await api.fsRead(projectDir + '/project.json');
-        const m = JSON.parse(raw) as ProjectMeta & { frame?: string };
+        const bundle = await api.projectBundle(projectDir);
+        primeProjectSources(projectDir, bundle.sources);
+        setFileIndex(bundle.files.filter((f) => !f.isDir).map((f) => ({ path: f.path, rel: f.rel, name: f.name })));
+        if (!bundle.meta) throw new Error('工程缺少 project.json');
+        const m = JSON.parse(bundle.meta) as ProjectMeta & { frame?: string };
         setMeta(m);
         document.title = `Tempus — ${m.name}`;
         /* 没定过画幅就先问一次（选择结果写回 project.json，之后不再打扰） */
         if (!m.frame) setFramePick(true);
+        setToast(`工程已载入 · ${bundle.files.length} 个文件 · ${Math.round(performance.now() - t0)} ms`);
       } catch (e) {
         setCompileMsg({ kind: 'err', text: '工程缺少 project.json，无法加载：' + String(e) });
       }
@@ -229,9 +238,29 @@ export function Workspace({ projectDir, onExit }: Props) {
     }
   }, [meta, projectDir]);
 
-  /* vendor 预取 */
-  useEffect(() => {
-    fetch('/render/vendor.js').then((r) => r.text()).then((t) => { vendorRef.current = t; }).catch(() => {});
+  /* vendor 预取：所有编译都要等它。
+   * 工程一次装载（project_bundle）只要几毫秒，常比 fetch 先回来；
+   * 旧代码只在 ref 为空时直接 return，预览会永远停在“正在编译”。 */
+  const vendorPromiseRef = useRef<Promise<string> | null>(null);
+  const ensureVendor = useCallback(async (): Promise<string> => {
+    if (vendorRef.current) return vendorRef.current;
+    if (!vendorPromiseRef.current) {
+      vendorPromiseRef.current = fetch('/render/vendor.js')
+        .then((r) => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.text();
+        })
+        .then((t) => {
+          if (!t) throw new Error('empty');
+          vendorRef.current = t;
+          return t;
+        })
+        .catch((e) => {
+          vendorPromiseRef.current = null;
+          throw e;
+        });
+    }
+    return vendorPromiseRef.current;
   }, []);
 
   /* 素材表：扫描工程里的音频/图片 → blob URL。
@@ -329,16 +358,18 @@ export function Workspace({ projectDir, onExit }: Props) {
   const compileNowRef = useRef<() => Promise<void>>(async () => {});
   const mediaReadyRef = useRef(false);
   const compileNow = useCallback(async () => {
-    if (!meta || !vendorRef.current) return;
+    if (!meta) return;
     if (compilingRef.current) { pendingRef.current = true; return; }
     compilingRef.current = true;
-    /* 首次编译前等素材表就绪：否则 Audio 拿到的是相对路径，会白报一次加载失败 */
-    if (!mediaReadyRef.current) {
-      try { await refreshMedia(); } catch { /* 素材缺失不该挡住编译 */ }
-      mediaReadyRef.current = true;
-    }
     setCompileMsg({ kind: 'busy', text: '正在编译……' });
     try {
+      /* 先等 vendor：project_bundle 可能比本地 fetch 更快返回 */
+      const vendor = vendorRef.current || await ensureVendor();
+      /* 首次编译前等素材表就绪：否则 Audio 拿到的是相对路径，会白报一次加载失败 */
+      if (!mediaReadyRef.current) {
+        try { await refreshMedia(); } catch { /* 素材缺失不该挡住编译 */ }
+        mediaReadyRef.current = true;
+      }
       const res = await compileProject(projectDir, meta.entry);
       if (!res.ok || !res.userJs) {
         setCompileMsg({ kind: 'err', text: '编译失败 · ' + (res.error ?? '').split('\n')[0] });
@@ -351,7 +382,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         return;
       }
       lastBuildRef.current = { userJs: res.userJs, userCss: res.userCss ?? '' };
-      const doc = buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', activeRef.current, mediaRef.current);
+      const doc = buildDocumentCached(vendor, res.userJs, res.userCss ?? '', activeRef.current, mediaRef.current);
       setSrcDoc(doc);
       setAudioFailed([]);
       setCompileMsg({ kind: 'ok', text: '编译通过' });
@@ -361,8 +392,15 @@ export function Workspace({ projectDir, onExit }: Props) {
       compilingRef.current = false;
       if (pendingRef.current) { pendingRef.current = false; void compileNowRef.current(); }
     }
-  }, [meta, projectDir, refreshMedia]);
+  }, [meta, projectDir, refreshMedia, ensureVendor]);
   compileNowRef.current = compileNow;
+
+  useEffect(() => {
+    void ensureVendor().then(() => {
+      /* vendor 晚于 meta 到达时补一次编译 */
+      if (!compilingRef.current && !lastBuildRef.current) void compileNowRef.current();
+    }).catch(() => { /* 编译时会给出可读错误 */ });
+  }, [ensureVendor]);
 
   /* 自动保存是「保存完立刻 onSaved」，等于每敲一下就整包重编译 + 重建 iframe。
    * 这里把 140ms 内的连续触发合并成一次（MCP 连写多个文件、连按 Ctrl+R 同理）。 */
@@ -395,7 +433,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       if (vendorRef.current && lastBuildRef.current) {
         const docs: Record<string, string> = {};
         for (const c of list) {
-          docs[c.id] = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, c.id);
+          docs[c.id] = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, c.id, mediaRef.current);
         }
         api.setCompositions(list, mk, docs, projectDir).catch(() => {});
       }
@@ -468,6 +506,8 @@ export function Workspace({ projectDir, onExit }: Props) {
     const un = listen<string>('mcp-file-changed', (rel) => {
       const root = projectDir.replace(/[\\/]+$/, '');
       const full = root + '/' + String(rel).replace(/\\/g, '/');
+      // AI 从 MCP 改了文件：内存源码缓存里的旧版本必须失效，否则预览会读旧码
+      dropProjectSource(projectDir, full);
       void bus.current.editor?.reloadFile(full);
       requestCompile();
     });
@@ -544,6 +584,7 @@ export function Workspace({ projectDir, onExit }: Props) {
 
     try {
       await api.fsWrite(full, src);
+      putProjectSource(projectDir, full, src);
       bus.current.refreshTree?.();
       await bus.current.editor?.openFile(full);
       setToast(`已创建 ${withExt}`);
@@ -554,6 +595,31 @@ export function Workspace({ projectDir, onExit }: Props) {
       throw new Error(msg);
     }
   }, [projectDir, meta]);
+
+  /* 导出工程包：工程设了「导出需密码」时现场验一次，
+   * 密码交给后端校验，前端不保存、不写盘。 */
+  const exportProject = useCallback(async (): Promise<void> => {
+    const out = await api.pickSaveFile('导出 .tempus 工程包', `${meta?.name ?? 'project'}.tempus`, 'tempus');
+    if (!out) return;
+    try {
+      const st = await api.lockStatus(projectDir);
+      let pw: string | null = null;
+      if (st.enabled && st.protectExport) {
+        pw = await askPassword({
+          title: '导出受保护的工程包',
+          label: '这个工程设置了导出密码',
+          hint: st.hint ? `密码提示：${st.hint}` : '密码只在本机校验',
+          okText: '导出'
+        });
+        if (!pw) return;
+      }
+      setToast('正在打包工程……');
+      await api.projectExportZip(projectDir, out, pw);
+      setToast('工程包已导出：' + out);
+    } catch (e) {
+      setToast('导出失败：' + String(e));
+    }
+  }, [projectDir, meta?.name]);
 
   const newFile = useCallback(async (): Promise<void> => {
     setNewFileOpen(true);
@@ -614,6 +680,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     { id: 'find', title: '在当前文件中查找', hint: 'Ctrl+F', run: () => bus.current.editor?.find() },
     { id: 'replace', title: '在当前文件中替换', hint: 'Ctrl+H', run: () => bus.current.editor?.replace() },
     { id: 'export', title: '导出视频（MP4）', hint: 'Ctrl+E', run: () => setExportOpen(true) },
+    { id: 'pkg', title: '导出工程包（.tempus）', run: () => void exportProject() },
     { id: 'term', title: '切换终端', hint: 'Ctrl+`', run: () => setTermOpen((v) => !v) },
     { id: 'git', title: '源代码管理：打开 Git 面板', run: () => setSideTab('git') },
     { id: 'files', title: '资源管理器：打开文件面板', run: () => setSideTab('files') },
@@ -685,6 +752,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         { id: 'open', label: '转到文件…', hint: 'Ctrl+P', run: () => { setPaletteOpen(false); setQuickOpen(true); } },
         { id: 'f-s2', sep: true },
         { id: 'export', label: '导出视频（MP4）…', hint: 'Ctrl+E', disabled: !cur, run: () => setExportOpen(true) },
+        { id: 'pkg', label: '导出工程包（.tempus）…', run: () => void exportProject() },
         { id: 'reveal', label: '在资源管理器中打开工程目录', run: () => { void api.openPath(projectDir).catch(() => {}); } },
         { id: 'f-s3', sep: true },
         { id: 'exit', label: '关闭工程，返回欢迎页', run: () => onExit() }
@@ -914,7 +982,7 @@ export function Workspace({ projectDir, onExit }: Props) {
                     const b = lastBuildRef.current;
                     if (!cur || !vendorRef.current || !b) return null;
                     return {
-                      html: buildDocumentCached(vendorRef.current, b.userJs, b.userCss, cur.id),
+                      html: buildDocumentCached(vendorRef.current, b.userJs, b.userCss, cur.id, mediaRef.current),
                       comp: cur
                     };
                   }}
@@ -1058,6 +1126,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       {quickOpen && (
         <QuickOpen
           projectDir={projectDir}
+          files={fileIndex}
           onOpen={(p) => { setQuickOpen(false); void bus.current.editor?.openFile(p); }}
           onClose={() => setQuickOpen(false)}
         />
@@ -1088,7 +1157,7 @@ export function Workspace({ projectDir, onExit }: Props) {
             if (!vendorRef.current) return '';
             const res = await compileProject(projectDir, meta!.entry);
             if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
-            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId);
+            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId, mediaRef.current);
           }}
         />
       )}
@@ -1103,7 +1172,7 @@ export function Workspace({ projectDir, onExit }: Props) {
             if (!vendorRef.current) return '';
             const res = await compileProject(projectDir, meta!.entry);
             if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
-            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId);
+            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId, mediaRef.current);
           }}
           progress={renderProg}
           onClose={() => setExportOpen(false)}

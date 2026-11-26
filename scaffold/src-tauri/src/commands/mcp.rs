@@ -321,6 +321,7 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
                 audio_path: None,
                 parallel: None,
                 fast_frames: None,
+                resume: None,
                 range: None,
                 enc_threads: None,
             };
@@ -464,6 +465,7 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
                     audio_path: None,       // 音频统一在最后 concat 时混一次
                     parallel,
                     fast_frames: None,
+                    resume: None,
                     range: None,
                     enc_threads: None,
                 };

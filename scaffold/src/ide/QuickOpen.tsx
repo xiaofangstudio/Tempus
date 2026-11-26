@@ -12,11 +12,13 @@ type Props = {
   projectDir: string;
   onOpen: (path: string) => void;
   onClose: () => void;
+  /** 打开工程时后端一次给的索引；有就不必再逐目录列一遍 */
+  files?: { path: string; name: string; rel: string }[];
 };
 
-export function QuickOpen({ projectDir, onOpen, onClose }: Props) {
+export function QuickOpen({ projectDir, onOpen, onClose, files: preset }: Props) {
   const [q, setQ] = useState('');
-  const [files, setFiles] = useState<{ path: string; name: string; rel: string }[]>([]);
+  const [files, setFiles] = useState<{ path: string; name: string; rel: string }[]>(preset ?? []);
   const [idx, setIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -25,6 +27,10 @@ export function QuickOpen({ projectDir, onOpen, onClose }: Props) {
 
   useEffect(() => {
     let alive = true;
+    if (preset && preset.length > 0) {
+      setFiles(preset);
+      return () => { alive = false; };
+    }
     (async () => {
       const root = projectDir.replace(/[\\/]+$/, '').replace(/\\/g, '/');
       const out: { path: string; name: string; rel: string }[] = [];
@@ -52,7 +58,7 @@ export function QuickOpen({ projectDir, onOpen, onClose }: Props) {
       if (alive) setFiles(out);
     })();
     return () => { alive = false; };
-  }, [projectDir]);
+  }, [projectDir, preset]);
 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase();

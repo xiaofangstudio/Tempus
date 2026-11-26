@@ -5,6 +5,7 @@ import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
 import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
 import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import { api } from '../core/tauri';
+import { putProjectSource } from '../core/compile';
 import { setupMonacoTypes, TEMPUS_THEME, TEMPUS_THEME_DARK } from './dts';
 import { loadSettings, onSettings, type Settings } from '../core/settings';
 import {
@@ -191,7 +192,31 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
       smoothScrolling: true,
       cursorSmoothCaretAnimation: 'on',
       suggestSelection: 'first',
-      bracketPairColorization: { enabled: true }
+      bracketPairColorization: { enabled: true },
+      /* 1.4.0 语法高亮 / 自动补全：
+       * - 语义高亮交给 TS 语言服务（变量/函数/类型比纯词法着色准）
+       * - 括号对参考线 + 当前出现处高亮，长场景文件里找对应位置更快
+       * - 片段与单词建议常开，React / Tempus 的补全表由 completions.ts 注册 */
+      'semanticHighlighting.enabled': true,
+      guides: { indentation: true, bracketPairs: true, highlightActiveIndentation: true },
+      occurrencesHighlight: 'singleFile',
+      selectionHighlight: true,
+      renderWhitespace: 'selection',
+      quickSuggestions: { other: true, comments: false, strings: false },
+      quickSuggestionsDelay: 20,
+      suggest: {
+        showSnippets: true,
+        showWords: true,
+        preview: true,
+        insertMode: 'insert',
+        showStatusBar: true
+      },
+      suggestOnTriggerCharacters: true,
+      acceptSuggestionOnEnter: 'on',
+      tabCompletion: 'on',
+      wordBasedSuggestions: 'matchingDocuments',
+      parameterHints: { enabled: true, cycle: true },
+      inlayHints: { enabled: 'on' }
     });
     edRef.current = ed;
     const sub = ed.onDidChangeModelContent(() => syncHist());
@@ -243,14 +268,17 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
     const m = modelsRef.current.get(path);
     if (!m) return false;
     try {
-      await api.fsWrite(path, m.getValue());
+      const value = m.getValue();
+      await api.fsWrite(path, value);
+      // 保存成功立刻更新编译器的内存源码表，下次编译直接读到新内容
+      putProjectSource(projectDir, path, value);
       bumpDirty(path, false);
       return true;
     } catch (e) {
       setStatus('保存失败：' + String(e));
       return false;
     }
-  }, [bumpDirty]);
+  }, [bumpDirty, projectDir]);
 
   const saveAll = useCallback(async (): Promise<number> => {
     const paths = [...dirtyRef.current];
