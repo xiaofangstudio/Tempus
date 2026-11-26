@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::process::Command;
 use std::sync::OnceLock;
+use tauri::Manager;
 
 /* 设备信息：给「偏好设置 → 渲染」显示，并作为并行渲染默认档位的参考。
  * 走 PowerShell CIM 查询（比 wmic 稳，Win11 已移除 wmic）；失败则退回环境变量，绝不阻塞启动。 */
@@ -74,4 +75,15 @@ $g=(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name;\
 #[tauri::command]
 pub fn sys_info() -> SysInfo {
     CACHE.get_or_init(probe).clone()
+}
+
+/* AI 实况跟随：MCP 改完文件，前端确认开关开着后调用。
+ * 只负责把主窗口恢复并聚焦，不改置顶状态（不抢用户的常驻层级）。 */
+#[tauri::command]
+pub fn app_focus(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
 }

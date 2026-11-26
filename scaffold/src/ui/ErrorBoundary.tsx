@@ -1,4 +1,5 @@
 import React from 'react';
+import { api } from '../core/tauri';
 
 /* 顶层错误边界：任何渲染期异常都落到一张可恢复的卡片上，而不是整屏空白。
  * 不吞异常——同时写 console，方便开发期定位。 */
@@ -15,6 +16,12 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[Tempus] 渲染异常：', error, info.componentStack);
+    void api.appLog(
+      'ERROR',
+      'react',
+      error.message || error.name || 'React 渲染异常',
+      [error.stack, info.componentStack].filter(Boolean).join('\n\n')
+    ).catch(() => {});
   }
 
   render(): React.ReactNode {

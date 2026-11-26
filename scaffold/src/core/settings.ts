@@ -16,6 +16,11 @@ export type Settings = {
   parallelRender: boolean;
   /** 并行路数（2~8），默认 4 */
   parallelCount: number;
+  /**
+   * AI 实况跟随：MCP 改写文件时把 Tempus 拉到前台、切到该文件，
+   * 并短暂显示绿色新增 / 红色删除。默认开。
+   */
+  aiFollow: boolean;
 };
 
 const KEY = 'tempus.settings.v1';
@@ -31,7 +36,8 @@ const DEFAULTS: Settings = {
   density: 'comfortable',
   theme: 'light',
   parallelRender: true,
-  parallelCount: 4
+  parallelCount: 4,
+  aiFollow: true
 };
 
 let cache: Settings | null = null;

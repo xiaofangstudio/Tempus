@@ -12,6 +12,8 @@ pub struct AppState {
     pub marks: Mutex<Vec<MarkEntry>>,
     pub docs: Mutex<HashMap<String, String>>,
     pub mcp_port: Mutex<u16>,
+    /** 本次 MCP 服务的一次性口令；停止后清空。 */
+    pub mcp_token: Mutex<String>,
     /* MCP → 前端的请求桥：有些能力（新建文件模板、主题 localStorage）只有前端有，
      * 后端发 mcp-request 事件并等前端 mcp_respond 回话（带超时）。 */
     pub mcp_pending: Mutex<HashMap<u64, std::sync::mpsc::Sender<String>>>,
@@ -45,6 +47,7 @@ impl AppState {
             marks: Mutex::new(Vec::new()),
             docs: Mutex::new(HashMap::new()),
             mcp_port: Mutex::new(0),
+            mcp_token: Mutex::new(String::new()),
             mcp_pending: Mutex::new(HashMap::new()),
             mcp_seq: std::sync::atomic::AtomicU64::new(0),
             render_cancel: Arc::new(AtomicBool::new(false)),
@@ -98,6 +101,7 @@ fn mcp_respond(state: tauri::State<AppState>, id: u64, payload: String) -> Resul
 }
 
 pub fn run() {
+    commands::logs::init();
     tauri::Builder::default()
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
@@ -112,6 +116,7 @@ pub fn run() {
             commands::fsx::fs_read_bytes,
             commands::fsx::fs_write_bytes,
             commands::sysinfo::sys_info,
+            commands::sysinfo::app_focus,
             commands::project::project_new,
             commands::project::recent_get,
             commands::project::recent_push,
@@ -119,6 +124,7 @@ pub fn run() {
             commands::project::pick_folder,
             commands::project::pick_save_file,
             commands::project::pick_open_file,
+            commands::project::pick_open_files,
             commands::project::project_bundle,
             commands::project::project_export_zip,
             commands::project::project_import_zip,
@@ -130,6 +136,9 @@ pub fn run() {
             commands::security::lock_disable,
             commands::security::lock_options,
             commands::security::lock_password_policy,
+            commands::logs::app_log,
+            commands::logs::logs_info,
+            commands::logs::logs_open,
             commands::skills::skills_list,
             commands::skills::skills_read,
             commands::mcp::mcp_start,
@@ -137,6 +146,7 @@ pub fn run() {
             commands::mcp::mcp_status,
             mcp_respond,
             commands::render::render_export,
+            commands::render::render_still,
             commands::render::render_cancel,
             commands::render::render_probe,
             commands::render::render_discard,

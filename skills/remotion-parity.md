@@ -18,6 +18,8 @@ Tempus 的 API 刻意与 Remotion 对齐，绝大多数 Remotion 场景代码改
 | `<AbsoluteFill>` | `<AbsoluteFill>` | 铺满画布 |
 | `Easing.*` | `Easing.*` | 含 `bezier` 与 `in/out/inOut` 组合器 |
 | `random(seed)` | `random(seed)` | 同语义，确定性 |
+| `staticFile('assets/x.png')` | `staticFile('assets/x.png')` | 1.5.0 起支持工程素材；图片用普通 `<img>` |
+| `Audio` | `Audio` | 支持 `src/volume/startFrom/durationInFrames/playbackRate/loop` |
 
 ```tsx
 // Remotion 写法
@@ -30,30 +32,30 @@ import { useFrame, useVideoConfig, spring } from 'tempus';
 
 | 你想写的 | 换成 |
 |---|---|
-| `import {Audio} from 'remotion'` | 暂无音频轨，用画面节奏表达；或用 `mark()` 打点提示配乐位置 |
-| `import {Video, OffthreadVideo} from 'remotion'` | 不支持视频源。需要动态影像就用 `three` 或 CSS/SVG 现画 |
-| `import {Img} from 'remotion'` | 用普通 `<img src="data:image/svg+xml;...">`，或内联 SVG / CSS 图形 |
-| `staticFile('logo.png')` | 无资源目录。图标一律内联 SVG，或 `data:` URL |
-| `<Composition>` 在 `Root.tsx` 里声明 | 用 `registerComposition({...})` 在入口文件里调用 |
+| `import {Video, OffthreadVideo} from 'remotion'` / `@remotion/media` | 不支持视频素材逐帧定位。需要动态影像用 `three`、CSS/SVG 或逐帧图片序列 |
+| `import {Img} from 'remotion'` | 用普通 `<img src={staticFile('assets/x.png')}>` |
+| `import {CanvasImage, AnimatedImage} from 'remotion'` | 普通 `<img>` / `<video>` 仅做静态展示；动画图用 CSS/SVG 手写 |
 | `@remotion/shapes` `<Circle> <Rect> <Triangle>` | 内联 SVG，或 `div` + `borderRadius` |
 | `@remotion/paths` `evolvePath()` | 手写 `interpolate` 驱动 `d` 属性，或改用 `transform` |
-| `@remotion/google-fonts` `loadFont()` | 用系统中文字体：`"Microsoft YaHei", "PingFang SC", system-ui` |
+| `@remotion/effects` / `effects` prop | 用 CSS `filter` / `clipPath` / `mask`，或 canvas |
+| `@remotion/google-fonts` `loadFont()` | 系统中文字体栈，或工程内 `@font-face` |
 | `@remotion/lottie` | 不支持，用 `Sequence` + 关键帧手写等价动画 |
 | `@remotion/three` `<ThreeCanvas>` | 直接用 `three` 手建 renderer，配合 `useFrame` 推进（见 three-d-scene） |
-| `delayRender() / continueRender()` | 不需要：所有资源都是同步/内置的 |
+| `Interactive.*` / Studio schema | Tempus 暂无 Studio 参数面板；把可变内容写成组件 props |
+| `delayRender() / continueRender()` | 不需要：渲染前统一等待图片/字体就绪 |
 | `calculateMetadata()` | 不需要：合成参数写在 `registerComposition` 里 |
 
 ## 搬运清单（按顺序检查）
 
 1. `import ... from 'remotion'` → `from 'tempus'`。
 2. `export const RemotionRoot` / `<Composition>` → 入口文件里 `registerComposition(...)`。
-3. 所有 `staticFile(...)`、`<Img>`、`<Audio>`、`<Video>` 替换掉。
-4. 字体换成系统字体栈。
+3. `staticFile()`、`<Audio>` 保留；`<Img>` 改普通 `<img>`；`<Video>` 删除或改写成帧序列。
+4. 字体换成系统字体栈，或 `@font-face` 引入工程内字体。
 5. 检查 CSS：删掉所有 `transition` / `animation` / `@keyframes`，改成 `interpolate` 驱动。
 6. 检查随机：所有 `Math.random()` → `random('有意义的 seed')`。
 7. 跑一遍「确定性纪律」（见 tempus-api.md 第 5 条）。
 
-## 最常见的两个坑
+## 最常见的三个坑
 
 **坑 1：CSS 动画必崩。**
 Remotion 也一样禁止，但很多人习惯性写 `transition: all .3s`。
@@ -63,3 +65,7 @@ Remotion 也一样禁止，但很多人习惯性写 `transition: all .3s`。
 **坑 2：Sequence 里用绝对帧号。**
 `<Sequence from={60}>` 内部 `useFrame()` 从 **0** 重新开始。
 若在内部还写 `frame > 60` 判断，会永远不成立。用局部帧号思考。
+
+**坑 3：素材写了相对路径但没进工程。**
+`staticFile('assets/x.png')` 只认工程内真实存在的文件；文件树有、但磁盘没有，预览会空，导出也会丢。
+先用素材面板导入，再从面板插入代码。

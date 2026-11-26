@@ -1,6 +1,6 @@
 [package]
 name = "tempus"
-version = "1.4.0"
+version = "1.7.0"
 description = "编码动效工作室：人写代码，实时渲染成片"
 authors = ["小方工作室"]
 license = "MIT"
@@ -28,4 +28,5 @@ portable-pty = "0.8"
 [profile.release]
 opt-level = 2
 lto = false
+
 

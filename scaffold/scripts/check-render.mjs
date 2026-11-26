@@ -78,6 +78,28 @@ ck(/project_bundle/.test(lib) && /projectBundle/.test(tauri) && /primeProjectSou
 ck(/project-import-progress/.test(proj) && /step_by\(workers\)/.test(proj) && /pickOpenFile/.test(read('src/ui/Welcome.tsx')),
   '工程包并行解压 + 导入进度 + 打开文件对话框');
 
+/* ⑤.1 1.5.0：素材库 / 导出素材表 / 单帧 PNG / MCP 扩能 */
+const media = read('src/core/media.ts');
+const asset = read('src/workspace/AssetPanel.tsx');
+ck(/inject_media_table/.test(rs) && /--allow-file-access-from-files/.test(rs) && /export_media_table/.test(rs),
+  '导出前统一注入 file:/// 素材表，UI / 序列器 / MCP 共用');
+ck(/WAIT_MEDIA_JS/.test(rs) && /document\.images/.test(rs) && /document\.fonts\.ready/.test(rs),
+  '逐帧截图前等图片解码与字体就绪');
+ck(/fn render_still/.test(rs) && /render_still/.test(lib) && /renderStill/.test(tauri) && /onStill/.test(read('src/workspace/PreviewPane.tsx')),
+  '当前帧 PNG：后端 + IPC + 预览工具栏已接通');
+ck(/listMediaEntries/.test(media) && /importMediaFiles/.test(media) && /pickOpenFiles/.test(asset) && /AssetPanel/.test(read('src/workspace/RightPanels.tsx')),
+  '素材库：扫描 / 批量导入 / 右侧面板已接入');
+ck(/list_assets/.test(mcp) && /import_asset/.test(mcp) && /export_still/.test(mcp) && /delete_file/.test(mcp) && /rename_file/.test(mcp),
+  'MCP 已扩到素材、删改文件与单帧导出');
+ck(/install_panic_hook/.test(read('src-tauri/src/commands/logs.rs')) && /pub fn app_log/.test(read('src-tauri/src/commands/logs.rs')) &&
+  /logs_info/.test(read('src-tauri/src/lib.rs')) && /logs_info/.test(read('src/core/tauri.ts')),
+  '崩溃日志：panic hook、日志命令与前端入口已接通');
+ck(/fn token_ok/.test(mcp) && /mcp_token/.test(read('src-tauri/src/lib.rs')) && /Bearer/.test(mcp),
+  'MCP 已加本地口令校验（Bearer / X-API-Key / query）');
+ck(/aiFollow: true/.test(settings) && /app_focus/.test(lib) && /appFocus/.test(tauri) &&
+  /showAiChange/.test(read('src/ide/EditorPane.tsx')) && /"old": old/.test(mcp),
+  'AI 实况跟随：开关、前台聚焦、切文件与 transient diff 回放已接通');
+
 /* ⑥ MCP 工具表是手写原始字符串，JSON 写错 = AI 一连上就报错 */
 const m = mcp.match(/const TOOLS: &str = r#"([\s\S]*?)"#;/);
 let tools = [];
@@ -101,6 +123,26 @@ if (tools.length) {
   const missing = names.filter((n) => !impl.includes(n));
   ck(missing.length === 0, missing.length ? '声明了但没实现：' + missing.join(', ') : `${names.length} 个工具全部有实现分支`);
 }
+
+/* ⑦ 内置技能库：索引是对象、文件必须存在、Remotion 外部 Skill 已落地 */
+const skills = JSON.parse(read('src-tauri/skills/skills.json'));
+const skillList = skills.skills || [];
+ck(Array.isArray(skillList) && skillList.length >= 20, `技能索引可解析（${skillList.length} 个）`);
+ck(/struct SkillIndex/.test(read('src-tauri/src/commands/skills.rs')), '技能加载器支持对象格式的 skills.json');
+const missingSkill = skillList.filter((s) => !fs.existsSync(fileURLToPath(new URL(`src-tauri/skills/${s.file}`, root))));
+ck(missingSkill.length === 0, missingSkill.length ? '索引指向不存在的文件：' + missingSkill.map((s) => s.file).join(', ') : '所有技能文件都存在');
+for (const f of ['remotion-official.md', 'remotion-markup.md', 'remotion-sequencing.md', 'remotion-captions.md', 'remotion-motion.md', 'remotion-performance.md', 'remotion-delivery.md']) {
+  ck(skillList.some((s) => s.file === f), `Remotion 外部 Skill 已收录：${f}`);
+}
+ck(/remotion-dev\/skills/.test(read('src-tauri/skills/CREDITS.md')), '外部 Skill 保留了来源与许可说明');
+
+ck(/lastUiTsRef/.test(ws) && /ts - lastUiTsRef\.current >= 60/.test(ws), '播放时 React 帧状态节流到约 15fps，预览 iframe 仍逐帧走');
+ck(/handleEditorSaved/.test(ws) && /onSaved=\{handleEditorSaved\}/.test(ws) && /handleNewFile/.test(ws),
+  'EditorPane 的 memo 不再被内联回调击穿');
+ck(/handleAssetsChanged/.test(ws) && /onAssetsChanged=\{handleAssetsChanged\}/.test(ws),
+  'RightPanels 的 memo 不再被内联素材回调击穿');
+ck(/contain: layout paint/.test(read('src/styles.css')) && /animation-play-state: paused/.test(read('src/styles.css')),
+  '工作台暂停环境光动画并隔离重绘区域');
 
 console.log(fail === 0 ? '\n✓ 渲染管线自检全部通过' : `\n✗ 共 ${fail} 处问题`);
 process.exit(fail === 0 ? 0 : 1);

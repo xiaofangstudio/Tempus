@@ -11,6 +11,11 @@ pub struct SkillMeta {
     pub desc: String,
 }
 
+#[derive(Deserialize)]
+struct SkillIndex {
+    skills: Vec<SkillMeta>,
+}
+
 pub fn skills_dir() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -32,7 +37,8 @@ pub fn skills_dir() -> PathBuf {
 pub fn load_index() -> Result<Vec<SkillMeta>, String> {
     let idx = skills_dir().join("skills.json");
     let raw = std::fs::read_to_string(idx).map_err(|e| format!("读取 skills.json 失败：{}", e))?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    let parsed: SkillIndex = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(parsed.skills)
 }
 
 pub fn read_by_file(file: &str) -> Result<String, String> {
@@ -53,4 +59,23 @@ pub fn skills_list() -> Result<Vec<SkillMeta>, String> {
 #[tauri::command]
 pub fn skills_read(file: String) -> Result<String, String> {
     read_by_file(&file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_loads_object_format() {
+        let list = load_index().expect("skills.json 必须能解析");
+        assert!(list.len() >= 10, "内置技能数量异常：{}", list.len());
+        assert!(list.iter().any(|s| s.file == "tempus-api.md"));
+        assert!(list.iter().any(|s| s.file == "remotion-official.md"));
+    }
+
+    #[test]
+    fn read_known_skill() {
+        let text = read_by_file("tempus-api.md").expect("内置技能应可读取");
+        assert!(text.contains("确定性"));
+    }
 }

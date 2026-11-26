@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { api, listen } from '../core/tauri';
 import { compileProject, buildDocumentCached, primeProjectSources, dropProjectSource, putProjectSource } from '../core/compile';
-import { buildMediaTable, AUDIO_EXT, MEDIA_EXT } from '../core/media';
+import { buildMediaTable, AUDIO_EXT, MEDIA_EXT, importMediaFiles } from '../core/media';
 import { mixTimelineWav, bytesToBase64, type AudioClip } from '../core/audio';
 import type { ScopeFile } from './AudioScope';
 import type { CompInfo, Mark, ProjectMeta, RenderProgress } from '../core/types';
@@ -90,6 +90,7 @@ export function Workspace({ projectDir, onExit }: Props) {
   const [loop, setLoop] = useState(true);
   const [compileMsg, setCompileMsg] = useState<{ kind: 'ok' | 'err' | 'busy'; text: string }>({ kind: 'busy', text: '正在编译……' });
   const [exportOpen, setExportOpen] = useState(false);
+  const [stillBusy, setStillBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [sideTab, setSideTab] = useState<SideTab>('files');
   const [termOpen, setTermOpen] = useState(false);
@@ -140,6 +141,8 @@ export function Workspace({ projectDir, onExit }: Props) {
   const [cursor, setCursor] = useState<{ line: number; col: number; sel: number } | null>(null);
   const [toast, setToast] = useState('');
   const [audioFiles, setAudioFiles] = useState<ScopeFile[]>([]);
+  /* 素材表每次重扫 +1，右侧素材面板据此刷新 */
+  const [assetVersion, setAssetVersion] = useState(0);
   /* 预览 iframe 上报的音频加载失败（静默无声是最难查的故障，必须显式化） */
   const [audioFailed, setAudioFailed] = useState<string[]>([]);
   /* 素材表：相对路径 → blob URL，注入预览 iframe 给 Audio/staticFile 用 */
@@ -197,6 +200,9 @@ export function Workspace({ projectDir, onExit }: Props) {
   const rafRef = useRef(0);
   const lastTsRef = useRef(0);
   const accRef = useRef(0);
+  /* UI 帧号/时间轴不必跟渲染帧率一样快：预览 iframe 仍按真实 rAF 逐帧走，
+   * React 这边约 15fps 更新一次就够了，避免每帧重渲染整个工作台。 */
+  const lastUiTsRef = useRef(0);
   const compilingRef = useRef(false);
   const pendingRef = useRef(false);
 
@@ -279,6 +285,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         setSrcDoc(buildDocumentCached(vendorRef.current, b.userJs, b.userCss, activeRef.current, table));
         setAudioFailed([]);
       }
+      setAssetVersion((v) => v + 1);
     } catch { /* 素材扫描失败不影响编译 */ }
   }, [projectDir]);
 
@@ -299,40 +306,26 @@ export function Workspace({ projectDir, onExit }: Props) {
 
   /* 从系统拖文件进来 → 拷到工程的 assets/（省掉「先复制到别处再找路径」） */
   const [dragOver, setDragOver] = useState(false);
+  /* 素材增删后统一刷新：预览素材表、文件树、再编译一次 */
+  const afterAssetChange = useCallback(async (): Promise<void> => {
+    await refreshMedia();
+    bus.current.refreshTree?.();
+    void compileNowRef.current();
+  }, [refreshMedia]);
+
   const importDropped = useCallback(async (paths: string[]): Promise<void> => {
-    const media = paths.filter((p) => MEDIA_EXT.test(p));
-    if (!media.length) {
+    if (!paths.some((p) => MEDIA_EXT.test(p))) {
       setToast('拖进来的不是媒体文件（支持 mp3 / wav / png / jpg / mp4 等）');
       return;
     }
-    const destDir = projectDir.replace(/[\\/]+$/, '') + '/assets';
-    const exists = async (p: string): Promise<boolean> => {
-      try { await api.fsRead(p); return true; } catch { return false; }
-    };
-    let ok = 0;
-    for (const src of media) {
-      const baseName = src.split(/[\\/]/).pop() ?? 'asset';
-      let name = baseName;
-      let i = 1;
-      while (await exists(destDir + '/' + name)) {
-        name = baseName.replace(/(\.[^.]+)$/, `-${i}$1`);
-        i++;
-      }
-      try {
-        const b64 = await api.fsReadBytes(src);
-        await api.fsWriteBytes(destDir + '/' + name, b64);
-        ok++;
-      } catch { /* 单个失败不影响其它 */ }
-    }
+    const { ok, failed } = await importMediaFiles(projectDir, paths);
     if (ok > 0) {
-      await refreshMedia();
-      bus.current.refreshTree?.();
-      void compileNowRef.current();
-      setToast(`已导入 ${ok} 个素材到 assets/`);
+      await afterAssetChange();
+      setToast(failed ? `已导入 ${ok} 个素材，${failed} 个失败` : `已导入 ${ok} 个素材到 assets/`);
     } else {
-      setToast('导入失败（文件被占用或没有权限）');
+      setToast('导入失败（文件被占用、没有权限，或不是支持的素材）');
     }
-  }, [projectDir, refreshMedia]);
+  }, [projectDir, afterAssetChange]);
 
   useEffect(() => {
     let alive = true;
@@ -466,16 +459,26 @@ export function Workspace({ projectDir, onExit }: Props) {
       }
       const dur = compsRef.current.find((c) => c.id === activeRef.current)?.durationInFrames ?? Infinity;
       if (frameRef.current >= dur) {
-        if (loop) { frameRef.current = 0; } else { frameRef.current = Math.max(0, dur - 1); setPlaying(false); }
+        if (loop) { frameRef.current = 0; }
+        else {
+          frameRef.current = Math.max(0, dur - 1);
+          setPlaying(false);
+          setFrame(frameRef.current);
+          lastUiTsRef.current = ts;
+        }
       }
       if (advanced) {
-        setFrame(frameRef.current);
+        // 预览每一帧都 seek，保证画面顺滑；React 状态按 ~15fps 节流
         previewRef.current?.seek(frameRef.current);
+        if (ts - lastUiTsRef.current >= 60) {
+          lastUiTsRef.current = ts;
+          setFrame(frameRef.current);
+        }
       }
       rafRef.current = requestAnimationFrame(step);
     };
     rafRef.current = requestAnimationFrame(step);
-    return () => { cancelAnimationFrame(rafRef.current); lastTsRef.current = 0; accRef.current = 0; };
+    return () => { cancelAnimationFrame(rafRef.current); lastTsRef.current = 0; accRef.current = 0; lastUiTsRef.current = 0; };
   }, [playing, loop]);
 
   const seekRafRef = useRef(0);
@@ -489,6 +492,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     seekRafRef.current = requestAnimationFrame(() => {
       seekRafRef.current = 0;
       frameRef.current = clamped;
+      lastUiTsRef.current = performance.now();
       setFrame(clamped);
       previewRef.current?.seek(clamped);
     });
@@ -501,18 +505,40 @@ export function Workspace({ projectDir, onExit }: Props) {
     return () => { un.then((f) => f()).catch(() => {}); };
   }, []);
 
-  /* MCP write_file → 热刷新打开的标签并重编译预览（Rust 端发 mcp-file-changed） */
+  /* MCP write_file → 热刷新打开的标签并重编译预览（Rust 端发 mcp-file-changed）
+   * 「AI 实况跟随」开着时，还要把窗口拉到前台、切到 AI 改的文件，
+   * 并用内联 diff 闪一下绿色新增 / 红色删除。 */
   useEffect(() => {
-    const un = listen<string>('mcp-file-changed', (rel) => {
+    const un = listen<string | { path: string; old?: string; new?: string; action?: string }>('mcp-file-changed', (p) => {
+      const rel = typeof p === 'string' ? p : p.path;
       const root = projectDir.replace(/[\\/]+$/, '');
       const full = root + '/' + String(rel).replace(/\\/g, '/');
+      const name = String(rel).split(/[\\/]/).pop() ?? String(rel);
       // AI 从 MCP 改了文件：内存源码缓存里的旧版本必须失效，否则预览会读旧码
       dropProjectSource(projectDir, full);
-      void bus.current.editor?.reloadFile(full);
+      bus.current.refreshTree?.();
+      if (loadSettings().aiFollow && typeof p !== 'string' && typeof p.new === 'string') {
+        void api.appFocus().catch(() => { /* 窗口已最小化/无焦点权限时不影响编辑 */ });
+        setToast(`AI 正在改 ${name} · 实时跟随`);
+        void bus.current.editor?.showAiChange({
+          path: full,
+          base: typeof p.old === 'string' ? p.old : '',
+          current: p.new,
+          lang: langOfReal(rel)
+        }).catch(() => { void bus.current.editor?.reloadFile(full); });
+      } else {
+        void bus.current.editor?.reloadFile(full);
+      }
       requestCompile();
     });
     return () => { un.then((f) => f()).catch(() => {}); };
-  }, [projectDir, compileNow]);
+  }, [projectDir, requestCompile]);
+
+  /* MCP 导入/删除素材 → 重扫素材表并刷新素材面板 */
+  useEffect(() => {
+    const un = listen<string>('mcp-assets-changed', () => { void afterAssetChange(); });
+    return () => { un.then((f) => f()).catch(() => {}); };
+  }, [afterAssetChange]);
 
   /* MCP set_frame：后端改完 project.json 发事件，这里把界面刷成新画幅 */
   useEffect(() => {
@@ -551,6 +577,16 @@ export function Workspace({ projectDir, onExit }: Props) {
   const onSelectComp = useCallback((id: string) => {
     activeRef.current = id;
     setActiveComp(id);
+  }, []);
+
+  /* 素材面板「插入代码」：插到当前编辑器选区，光标处立即可见 */
+  const insertAssetSnippet = useCallback((code: string): void => {
+    const ed = bus.current.editor;
+    if (!ed || !ed.insertSnippet(code)) {
+      setToast('先在编辑器里打开一个文件，再插入素材代码');
+      return;
+    }
+    setToast('素材代码已插入当前文件');
   }, []);
 
   /* 切换合成需要重建注入文档（compId 变了） */
@@ -637,6 +673,18 @@ export function Workspace({ projectDir, onExit }: Props) {
             const k: 'visual' | 'audio' = args.kind === 'audio' ? 'audio' : 'visual';
             const path = await createFile(k, args.path ?? 'untitled.tsx');
             res = { ok: true, path, kind: k };
+            /* 新建文件也是一次 AI 改动：跟随开关开着就前台展示整段新增 */
+            if (loadSettings().aiFollow) {
+              const root = projectDir.replace(/[\\/]+$/, '');
+              const full = root + '/' + path.replace(/\\/g, '/');
+              void api.appFocus().catch(() => {});
+              try {
+                const text = await api.fsRead(full);
+                await bus.current.editor?.showAiChange({
+                  path: full, base: '', current: text, lang: langOfReal(path)
+                });
+              } catch { /* 新建已成功；回放失败不影响文件 */ }
+            }
           } else if (kind === 'set_theme') {
             const cur = loadSettings().theme;
             const next: Theme = args.theme === 'toggle'
@@ -657,8 +705,14 @@ export function Workspace({ projectDir, onExit }: Props) {
       })();
     });
     return () => { un.then((f) => f()).catch(() => {}); };
-  }, [createFile, setThemeNow]);
+  }, [createFile, setThemeNow, projectDir]);
   const handleSearchChanged = useCallback(() => { requestCompile(); }, [requestCompile]);
+  /* 这两个回调必须稳定：EditorPane 是 React.memo，若每次渲染都传新函数，
+   * 播放时 30fps 的父级更新会把整个 Monaco 编辑器一起重渲染。 */
+  const handleEditorSaved = useCallback(() => { requestCompile(); }, [requestCompile]);
+  const handleNewFile = useCallback(() => { void newFile(); }, [newFile]);
+  /* RightPanels 也是 memo，素材变更回调同样不能每帧新建 */
+  const handleAssetsChanged = useCallback(() => { void afterAssetChange(); }, [afterAssetChange]);
   const handleOpenDiff = useCallback((rel: string, kind: 'worktree' | 'index') => {
     void openGitDiff(rel, kind);
   }, [openGitDiff]);
@@ -680,6 +734,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     { id: 'find', title: '在当前文件中查找', hint: 'Ctrl+F', run: () => bus.current.editor?.find() },
     { id: 'replace', title: '在当前文件中替换', hint: 'Ctrl+H', run: () => bus.current.editor?.replace() },
     { id: 'export', title: '导出视频（MP4）', hint: 'Ctrl+E', run: () => setExportOpen(true) },
+    { id: 'still', title: '导出当前帧 PNG', run: () => void exportStill() },
     { id: 'pkg', title: '导出工程包（.tempus）', run: () => void exportProject() },
     { id: 'term', title: '切换终端', hint: 'Ctrl+`', run: () => setTermOpen((v) => !v) },
     { id: 'git', title: '源代码管理：打开 Git 面板', run: () => setSideTab('git') },
@@ -722,6 +777,33 @@ export function Workspace({ projectDir, onExit }: Props) {
   const projName = meta?.name ?? projectDir.split(/[\\/]/).pop() ?? '工程';
   const fileName = activeFile ? activeFile.split(/[\\/]/).pop() : '';
 
+  /* 导出用的注入文档：不塞预览用的 blob 表，由后端在写 page.html 时
+   * 统一注入 file:/// 素材表（无头 Edge 里 blob 不存在）。 */
+  const buildExportHtml = useCallback(async (compId: string): Promise<string> => {
+    const vendor = vendorRef.current;
+    if (!vendor) throw new Error('编译引擎尚未就绪');
+    const res = await compileProject(projectDir, meta?.entry ?? 'src/index.tsx');
+    if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
+    return buildDocumentCached(vendor, res.userJs, res.userCss ?? '', compId);
+  }, [projectDir, meta]);
+
+  /* 当前帧 PNG：封面、缩略图、单帧检查都用得上 */
+  const exportStill = useCallback(async (): Promise<void> => {
+    if (!cur) { setToast('还没有可导出的合成'); return; }
+    const f = frameRef.current;
+    const p = await api.pickSaveFile('导出当前帧 PNG', `${cur.id}-${String(f).padStart(4, '0')}.png`, 'png');
+    if (!p) return;
+    setStillBusy(true);
+    setToast('正在导出当前帧…');
+    try {
+      const html = await buildExportHtml(cur.id);
+      const out = await api.renderStill({ projectDir, html, comp: cur, frame: f, outPath: p });
+      setToast(`当前帧已导出：${out}`);
+    } catch (e) {
+      setToast('导出静帧失败：' + String(e));
+    } finally { setStillBusy(false); }
+  }, [cur, projectDir, buildExportHtml]);
+
   /* ---------------- 菜单栏 ---------------- */
   const edCmd = (fn: (h: EditorHandle) => void) => (): void => {
     const h = bus.current.editor;
@@ -752,6 +834,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         { id: 'open', label: '转到文件…', hint: 'Ctrl+P', run: () => { setPaletteOpen(false); setQuickOpen(true); } },
         { id: 'f-s2', sep: true },
         { id: 'export', label: '导出视频（MP4）…', hint: 'Ctrl+E', disabled: !cur, run: () => setExportOpen(true) },
+        { id: 'still', label: '导出当前帧 PNG…', disabled: !cur || stillBusy, run: () => void exportStill() },
         { id: 'pkg', label: '导出工程包（.tempus）…', run: () => void exportProject() },
         { id: 'reveal', label: '在资源管理器中打开工程目录', run: () => { void api.openPath(projectDir).catch(() => {}); } },
         { id: 'f-s3', sep: true },
@@ -1001,11 +1084,11 @@ export function Workspace({ projectDir, onExit }: Props) {
           <Suspense fallback={<PaneSkeleton text="正在装载编辑器……" />}>
             <EditorPane
               projectDir={projectDir}
-              onSaved={() => requestCompile()}
+              onSaved={handleEditorSaved}
               onDirtyChange={setDirtyCount}
               onActiveChange={setActiveFile}
               onCursorChange={setCursor}
-              onNewFile={() => void newFile()}
+              onNewFile={handleNewFile}
               bus={bus}
             />
           </Suspense>
@@ -1040,6 +1123,8 @@ export function Workspace({ projectDir, onExit }: Props) {
                 onStep={(d) => seek(frameRef.current + d)}
                 onSeek={seek}
                 onToggleLoop={() => setLoop((l) => !l)}
+                onStill={() => void exportStill()}
+                stillBusy={stillBusy}
               />
             </div>
             {/* 监视器 ↔ 右侧面板：面板里有合成列表等，也能拖宽拖窄 */}
@@ -1060,6 +1145,10 @@ export function Workspace({ projectDir, onExit }: Props) {
                 activeComp={activeComp}
                 onSelectComp={onSelectComp}
                 projectDir={projectDir}
+                assetVersion={assetVersion}
+                onAssetsChanged={handleAssetsChanged}
+                onInsertSnippet={insertAssetSnippet}
+                onToast={setToast}
               />
             </div>
           </div>
@@ -1153,12 +1242,7 @@ export function Workspace({ projectDir, onExit }: Props) {
           projectDir={projectDir}
           audioFiles={audioFiles}
           onClose={() => setSeqOpen(false)}
-          buildHtml={async (compId: string) => {
-            if (!vendorRef.current) return '';
-            const res = await compileProject(projectDir, meta!.entry);
-            if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
-            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId, mediaRef.current);
-          }}
+          buildHtml={buildExportHtml}
         />
       )}
 
@@ -1168,12 +1252,7 @@ export function Workspace({ projectDir, onExit }: Props) {
           projectDir={projectDir}
           hasAudio={audioFiles.length > 0}
           getPreviewWindow={() => previewRef.current?.getWindow() ?? null}
-          buildHtml={async (compId: string) => {
-            if (!vendorRef.current) return '';
-            const res = await compileProject(projectDir, meta!.entry);
-            if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
-            return buildDocumentCached(vendorRef.current, res.userJs, res.userCss ?? '', compId, mediaRef.current);
-          }}
+          buildHtml={buildExportHtml}
           progress={renderProg}
           onClose={() => setExportOpen(false)}
         />

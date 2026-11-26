@@ -2,7 +2,8 @@ use serde_json::{json, Value};
 use std::io::prelude::*;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 use tauri::Manager;
 
@@ -13,6 +14,55 @@ use crate::AppState;
  * 方法仅支持本机回环，无任何外网行为。 */
 
 static MCP_STOP: AtomicBool = AtomicBool::new(false);
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/* 本地 MCP 口令：进程内一次性随机串。
+ * 不引 rand 依赖；nanos + 原子序号做 XOR 混淆，足够阻止同机随手扫端口。
+ * 每次启动重新生成，停止即失效。 */
+pub fn make_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ seq.rotate_left(17) ^ 0x9e3779b97f4a7c15;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    format!("tps_{:016x}{:08x}", x, seq as u32)
+}
+
+fn query_token(path: &str) -> Option<&str> {
+    let q = path.split_once('?')?.1;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == "token" || k == "t" {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn token_ok(headers: &std::collections::HashMap<String, String>, path: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if let Some(v) = headers.get("authorization") {
+        let v = v.trim();
+        let raw = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).unwrap_or(v);
+        if raw == token {
+            return true;
+        }
+    }
+    if headers.get("x-api-key").map(|v| v.trim()) == Some(token) {
+        return true;
+    }
+    query_token(path) == Some(token)
+}
 
 fn find_subseq(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
@@ -66,7 +116,7 @@ fn write_response(
 ) {
     let reason = match status {
         200 => "OK", 202 => "Accepted", 204 => "No Content",
-        400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Error",
+        400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Error",
     };
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, accept, authorization, x-api-key, mcp-session-id, mcp-protocol-version\r\nAccess-Control-Expose-Headers: mcp-session-id, mcp-protocol-version\r\n",
@@ -81,7 +131,7 @@ fn write_response(
     let _ = stream.flush();
 }
 
-pub fn start_server(app: tauri::AppHandle, port: u16) -> Result<u16, String> {
+pub fn start_server(app: tauri::AppHandle, port: u16, token: String) -> Result<u16, String> {
     MCP_STOP.store(false, Ordering::SeqCst);
     let listener = TcpListener::bind(format!("127.0.0.1:{}", port))
         .map_err(|e| format!("端口 {} 占用：{}", port, e))?;
@@ -91,10 +141,11 @@ pub fn start_server(app: tauri::AppHandle, port: u16) -> Result<u16, String> {
             if MCP_STOP.load(Ordering::SeqCst) { break; }
             let mut stream = match stream { Ok(s) => s, Err(_) => continue };
             let app = app.clone();
+            let token = token.clone();
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(20)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(20)));
-                let Some((method, path, _headers, body)) = read_request(&mut stream) else { return };
+                let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
 
                 if method == "OPTIONS" {
                     write_response(&mut stream, 204, "text/plain", &[], "");
@@ -102,7 +153,15 @@ pub fn start_server(app: tauri::AppHandle, port: u16) -> Result<u16, String> {
                 }
                 if method == "GET" && (path == "/health" || path.starts_with("/health?")) {
                     write_response(&mut stream, 200, "application/json", &[],
-                        &json!({ "ok": true, "server": "tempus", "transport": "streamable-http" }).to_string());
+                        &json!({ "ok": true, "server": "tempus", "transport": "streamable-http", "auth": "token" }).to_string());
+                    return;
+                }
+                /* 除了健康检查，所有 /mcp 请求都必须带本次口令：
+                 * Authorization: Bearer <token>、X-API-Key，或 ?token=<token>。 */
+                if !token_ok(&headers, &path, &token) {
+                    write_response(&mut stream, 401, "application/json",
+                        &[("WWW-Authenticate", "Bearer".to_string())],
+                        &json!({ "error": "unauthorized", "code": -32001, "hint": "在 Tempus 右侧 MCP 面板复制完整配置，口令随服务启动生成" }).to_string());
                     return;
                 }
                 /* Streamable HTTP 规范允许服务端不提供 GET SSE 流，但必须回 405；
@@ -166,11 +225,14 @@ fn handle_rpc(app: &tauri::AppHandle, msg: Value) -> Option<Value> {
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "tempus", "version": "0.1.0" },
-                "instructions": "Tempus 编码动效工作室：人写/机写 React 场景代码，逐帧渲染成 MP4。写场景前先 read_skill『tempus-api.md』；动效方法论用 list_skills / read_skill 获取。write_file 会自动触发应用内预览重编译。"
+                "serverInfo": { "name": "tempus", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Tempus 编码动效工作室：人写/机写 React 场景代码，逐帧渲染成 MP4。写场景前先 read_skill『tempus-api.md』；动效方法论用 list_skills / read_skill 获取。write_file 会自动触发应用内预览重编译；开启『AI 实况跟随』时还会把应用拉到前台并回放增删。"
             })
         }
-        "tools/list" => json!({ "tools": TOOLS }),
+        // MCP 协议要求 tools 是数组；TOOLS 常量为了给界面展示存的是 JSON 文本
+        "tools/list" => json!({
+            "tools": serde_json::from_str::<Value>(TOOLS).unwrap_or_else(|_| json!([]))
+        }),
         "tools/call" => {
             let state = app.state::<AppState>();
             match tool_call(app, &state, &msg) {
@@ -198,6 +260,54 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     Ok(p)
 }
+
+fn asset_kind(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" | "opus" | "weba" | "aiff" | "aif" => Some("audio"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => Some("image"),
+        "mp4" | "webm" => Some("video"),
+        "woff" | "woff2" | "ttf" | "otf" => Some("font"),
+        _ => None,
+    }
+}
+
+fn walk_assets(root: &Path, dir: &Path, depth: u32, out: &mut Vec<Value>) {
+    if depth > 4 || out.len() >= 200 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+    for e in rd.flatten() {
+        if out.len() >= 200 { return; }
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if name.starts_with('.') || matches!(name.as_str(),
+                "node_modules" | "out" | "dist" | "target" | "src-tauri" | "public") { continue; }
+            walk_assets(root, &p, depth + 1, out);
+            continue;
+        }
+        let Some(kind) = asset_kind(&name) else { continue; };
+        let Ok(rel) = p.strip_prefix(root) else { continue; };
+        out.push(json!({
+            "path": rel.to_string_lossy().replace('\\', "/"),
+            "kind": kind,
+            "size": e.metadata().map(|m| m.len()).unwrap_or(0)
+        }));
+    }
+}
+
+/* 给目标文件找不冲突的名字：foo.png → foo-1.png */
+fn unique_path(p: PathBuf) -> PathBuf {
+    if !p.exists() { return p; }
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("asset").to_string();
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    for i in 1..1000 {
+        let name = if ext.is_empty() { format!("{}-{}", stem, i) } else { format!("{}-{}.{}", stem, i, ext) };
+        let cand = p.with_file_name(name);
+        if !cand.exists() { return cand; }
+    }
+    p
+}
+
 
 /* ---------- 前端请求桥 ----------
  * create_file（模板在前端）、set_theme（存在 localStorage）只有前端能做。
@@ -269,6 +379,61 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
             let out = walk_tree(&root, &root, 0, 4)?;
             Ok(json!({ "files": out }).to_string())
         }
+        "list_assets" => {
+            let mut assets = Vec::new();
+            walk_assets(&root, &root, 0, &mut assets);
+            Ok(json!({ "assets": assets }).to_string())
+        }
+        "import_asset" => {
+            let source = args.get("source_path").and_then(|p| p.as_str()).ok_or("缺少 source_path（系统绝对路径）")?;
+            let src = PathBuf::from(source);
+            if !src.is_file() { return Err(format!("文件不存在：{}", source)); }
+            let name = src.file_name().and_then(|s| s.to_str()).ok_or("文件名无效")?.to_string();
+            let kind = asset_kind(&name).ok_or("不支持的素材类型（图片/音频/视频/字体）")?;
+            let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            if size > 64 * 1024 * 1024 { return Err("素材超过 64MB".into()); }
+            let rel = args.get("path").and_then(|p| p.as_str())
+                .map(|p| p.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| format!("assets/{}", name));
+            let rel = if rel.ends_with('/') { format!("{}{}", rel, name) } else { rel };
+            let dest = unique_path(safe_join(&root, &rel)?);
+            if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            std::fs::copy(&src, &dest).map_err(|e| format!("复制失败：{}", e))?;
+            let rel_out = dest.strip_prefix(&root).unwrap_or(&dest).to_string_lossy().replace('\\', "/");
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("mcp-assets-changed", rel_out.clone());
+            }
+            Ok(json!({ "ok": true, "path": rel_out, "kind": kind, "size": size,
+                "usage": format!("staticFile(\"{}\")", rel_out) }).to_string())
+        }
+        "delete_file" => {
+            let rel = args.get("path").and_then(|p| p.as_str()).ok_or("缺少 path")?;
+            let norm = rel.replace('\\', "/");
+            if norm == "project.json" { return Err("project.json 不能删除".into()); }
+            let p = safe_join(&root, rel)?;
+            if !p.is_file() { return Err("只能删除工程内的普通文件".into()); }
+            std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+            if let Some(w) = app.get_webview_window("main") {
+                let ev = if asset_kind(&norm).is_some() { "mcp-assets-changed" } else { "mcp-file-changed" };
+                let _ = w.emit(ev, norm);
+            }
+            Ok(json!({ "ok": true, "deleted": rel }).to_string())
+        }
+        "rename_file" => {
+            let from = args.get("from").and_then(|p| p.as_str()).ok_or("缺少 from")?;
+            let to = args.get("to").and_then(|p| p.as_str()).ok_or("缺少 to")?;
+            if from.replace('\\', "/") == "project.json" { return Err("project.json 不能重命名".into()); }
+            let a = safe_join(&root, from)?;
+            let b = safe_join(&root, to)?;
+            if !a.is_file() { return Err("from 不是工程内的普通文件".into()); }
+            if b.exists() { return Err("目标已存在，拒绝覆盖".into()); }
+            if let Some(parent) = b.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            std::fs::rename(&a, &b).map_err(|e| e.to_string())?;
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("mcp-assets-changed", to.replace('\\', "/"));
+            }
+            Ok(json!({ "ok": true, "from": from, "to": to }).to_string())
+        }
         "read_file" => {
             let rel = args.get("path").and_then(|p| p.as_str()).ok_or("缺少 path")?;
             let p = safe_join(&root, rel)?;
@@ -282,10 +447,18 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            /* 旧文本一起发给前端：开了「AI 实况跟随」时用它做一次瞬时 diff，
+             * 让用户看到 AI 到底加了什么、删了什么，而不是文件突然变了。 */
+            let old = std::fs::read_to_string(&p).unwrap_or_default();
             std::fs::write(&p, content).map_err(|e| e.to_string())?;
             // 触发前端重新编译：向窗口发事件
             if let Some(w) = app.get_webview_window("main") {
-                let _ = w.emit("mcp-file-changed", rel);
+                let _ = w.emit("mcp-file-changed", json!({
+                    "path": rel,
+                    "old": old,
+                    "new": content,
+                    "action": "write"
+                }));
             }
             Ok(json!({ "ok": true, "written": rel }).to_string())
         }
@@ -329,6 +502,33 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
             let app2 = app.clone();
             let res = crate::commands::render::render_export_sync(app2, req);
             res
+        }
+        "export_still" => {
+            let comp_id = args.get("comp_id").and_then(|c| c.as_str()).ok_or("缺少 comp_id")?;
+            let frame = args.get("frame").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+            let doc = {
+                let docs = state.docs.lock().map_err(|e| e.to_string())?;
+                docs.get(comp_id).cloned().ok_or(format!("合成 {} 不存在或尚未编译", comp_id))?
+            };
+            let comps = state.comps.lock().map_err(|e| e.to_string())?;
+            let comp = comps.iter().find(|c| c.id == comp_id).cloned().ok_or("合成不存在")?;
+            drop(comps);
+            let f = frame.min(comp.durationInFrames.saturating_sub(1));
+            let out = args.get("out_path").and_then(|o| o.as_str()).map(String::from)
+                .unwrap_or_else(|| root.join("out").join(format!("{}-{}.png", comp_id, f)).to_string_lossy().to_string());
+            let req = crate::commands::render::RenderReq {
+                html: doc,
+                comp: crate::commands::render::Comp {
+                    id: comp.id.clone(), width: comp.width, height: comp.height,
+                    fps: comp.fps, duration_in_frames: comp.durationInFrames,
+                },
+                out_path: out.clone(),
+                crf: 20,
+                project_dir: root.to_string_lossy().to_string(),
+                audio_path: None, parallel: None, fast_frames: None,
+                resume: None, range: None, enc_threads: None,
+            };
+            crate::commands::render::render_still_sync(req, f, &out)
         }
         "list_skills" => {
             let skills = crate::commands::skills::load_index().unwrap_or_default();
@@ -514,7 +714,7 @@ const TOOLS: &str = r#"[
   { "name": "project_info", "description": "获取 Tempus 工程信息：名称、入口、帧率、画布尺寸与已注册合成", "inputSchema": { "type": "object", "properties": {} } },
   { "name": "list_files", "description": "列出工程文件树（相对路径）", "inputSchema": { "type": "object", "properties": {} } },
   { "name": "read_file", "description": "读取工程内文件文本", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } },
-  { "name": "write_file", "description": "写入工程内文件（会触发应用自动重新编译预览）", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } },
+  { "name": "write_file", "description": "写入工程内文件（会触发应用自动重新编译预览；开启 AI 实况跟随时还会前台回放改动）", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } },
   { "name": "get_compositions", "description": "列出全部合成（尺寸/帧率/时长）与标记", "inputSchema": { "type": "object", "properties": {} } },
   { "name": "render_video", "description": "渲染导出 MP4（阻塞直到完成）。comp_id 必填；out_path 可选（默认 工程/out/<id>.mp4）；crf 默认 20", "inputSchema": { "type": "object", "properties": { "comp_id": { "type": "string" }, "out_path": { "type": "string" }, "crf": { "type": "number" } }, "required": ["comp_id"] } },
   { "name": "list_skills", "description": "列出内置技能（动效方法论库）", "inputSchema": { "type": "object", "properties": {} } },
@@ -522,15 +722,23 @@ const TOOLS: &str = r#"[
   { "name": "create_file", "description": "按内置模板新建文件（与应用里「新建文件」同一套模板，会自动带上工程画幅与帧率）。kind: visual=画面文件（registerComposition 骨架）/ audio=音频文件（Audio + 淡入淡出）；path 为工程内相对路径，如 src/scenes/Title.tsx", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "kind": { "type": "string", "enum": ["visual", "audio"] } }, "required": ["path"] } },
   { "name": "set_frame", "description": "设置工程画幅（写入 project.json）。可以传 preset（16:9 / 9:16 / 1:1 / 4:5 / 2.39:1 / 4:3），也可以传 width+height（自动取偶数），fps 可选。已有合成里写死的 width/height 不会被改。", "inputSchema": { "type": "object", "properties": { "preset": { "type": "string" }, "width": { "type": "number" }, "height": { "type": "number" }, "fps": { "type": "number" } } } },
   { "name": "set_theme", "description": "切换界面主题（浅色 / 暗色）。theme: light / dark / toggle（默认 toggle）", "inputSchema": { "type": "object", "properties": { "theme": { "type": "string", "enum": ["light", "dark", "toggle"] } } } },
-  { "name": "sequencer_render", "description": "多段合并渲染（等价界面里的「序列器」）：按 comp_ids 给定顺序逐段渲染再拼接成一条成片。out_path 可选（默认 工程/out/sequence-<时间戳>.mp4）；crf 默认 20；parallel 为并行路数（1~8）；audio_path 可选，整条铺满。阻塞直到完成。", "inputSchema": { "type": "object", "properties": { "comp_ids": { "type": "array", "items": { "type": "string" } }, "out_path": { "type": "string" }, "crf": { "type": "number" }, "parallel": { "type": "number" }, "audio_path": { "type": "string" } }, "required": ["comp_ids"] } }
+  { "name": "sequencer_render", "description": "多段合并渲染（等价界面里的「序列器」）：按 comp_ids 给定顺序逐段渲染再拼接成一条成片。out_path 可选（默认 工程/out/sequence-<时间戳>.mp4）；crf 默认 20；parallel 为并行路数（1~8）；audio_path 可选，整条铺满。阻塞直到完成。", "inputSchema": { "type": "object", "properties": { "comp_ids": { "type": "array", "items": { "type": "string" } }, "out_path": { "type": "string" }, "crf": { "type": "number" }, "parallel": { "type": "number" }, "audio_path": { "type": "string" } }, "required": ["comp_ids"] } },
+  { "name": "list_assets", "description": "列出工程素材（图片/音频/视频/字体），返回相对路径、类型与字节大小；用 staticFile(\"相对路径\") 引用", "inputSchema": { "type": "object", "properties": {} } },
+  { "name": "import_asset", "description": "把系统里的素材复制进工程（默认 assets/），返回可直接用的 staticFile 路径。source_path 必须是绝对路径；path 可选，缺省按原文件名；重名自动加序号", "inputSchema": { "type": "object", "properties": { "source_path": { "type": "string" }, "path": { "type": "string" } }, "required": ["source_path"] } },
+  { "name": "delete_file", "description": "删除工程内普通文件（project.json 不可删）。assets 删除会同步刷新素材表；源码删除会触发重编译", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } },
+  { "name": "rename_file", "description": "重命名/移动工程内文件（不覆盖已有目标，project.json 不可改）", "inputSchema": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] } },
+  { "name": "export_still", "description": "导出单帧无损 PNG（封面/缩略图/单帧检查）。comp_id 必填；frame 默认 0；out_path 可选（默认 工程/out/<id>-<frame>.png）", "inputSchema": { "type": "object", "properties": { "comp_id": { "type": "string" }, "frame": { "type": "number" }, "out_path": { "type": "string" } }, "required": ["comp_id"] } }
 ]"#;
 
 #[tauri::command]
-pub fn mcp_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, port: u32, project_dir: String) -> Result<u16, String> {
+pub fn mcp_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, port: u32, project_dir: String) -> Result<serde_json::Value, String> {
     *state.project_dir.lock().map_err(|e| e.to_string())? = project_dir.clone();
-    let p = start_server(app, port as u16)?;
+    let token = make_token();
+    *state.mcp_token.lock().map_err(|e| e.to_string())? = token.clone();
+    let p = start_server(app, port as u16, token.clone())?;
     *state.mcp_port.lock().map_err(|e| e.to_string())? = p;
-    Ok(p)
+    crate::commands::logs::event("INFO", "mcp", "服务启动", &format!("127.0.0.1:{p}"));
+    Ok(json!({ "port": p, "token": token }))
 }
 
 #[tauri::command]
@@ -541,6 +749,8 @@ pub fn mcp_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
         MCP_STOP.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", port));
         *state.mcp_port.lock().map_err(|e| e.to_string())? = 0;
+        *state.mcp_token.lock().map_err(|e| e.to_string())? = String::new();
+        crate::commands::logs::event("INFO", "mcp", "服务停止", &format!("port={port}"));
     }
     Ok(())
 }
@@ -548,5 +758,34 @@ pub fn mcp_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn mcp_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let port = *state.mcp_port.lock().map_err(|e| e.to_string())?;
-    Ok(json!({ "running": port != 0, "port": port }))
+    let token = state.mcp_token.lock().map_err(|e| e.to_string())?.clone();
+    Ok(json!({ "running": port != 0, "port": port, "token": if port != 0 { token } else { String::new() } }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn h(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn accepts_bearer_api_key_and_query() {
+        let t = "tps_deadbeef";
+        assert!(token_ok(&h(&[("authorization", "Bearer tps_deadbeef")]), "/mcp", t));
+        assert!(token_ok(&h(&[("x-api-key", "tps_deadbeef")]), "/mcp", t));
+        assert!(token_ok(&h(&[]), "/mcp?token=tps_deadbeef", t));
+        assert!(!token_ok(&h(&[("authorization", "Bearer nope")]), "/mcp", t));
+        assert!(!token_ok(&h(&[]), "/mcp", ""));
+    }
+
+    #[test]
+    fn token_is_unguessable_shape() {
+        let a = make_token();
+        let b = make_token();
+        assert!(a.starts_with("tps_"));
+        assert_ne!(a, b);
+    }
 }

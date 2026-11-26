@@ -7,3 +7,4 @@ pub mod terminal;
 pub mod git;
 pub mod sysinfo;
 pub mod security;
+pub mod logs;

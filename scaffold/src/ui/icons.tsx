@@ -31,6 +31,9 @@ export const IconLoop = ({ size, style }: P) => (
 export const IconExport = ({ size, style }: P) => (
   <svg {...s(size)} style={style} viewBox="0 0 24 24"><path d="M12 3v12" /><path d="M7 10l5 5 5-5" /><path d="M4 19h16" /></svg>
 );
+export const IconCamera = ({ size, style }: P) => (
+  <svg {...s(size)} style={style} viewBox="0 0 24 24"><path d="M4 8h3l2-2h6l2 2h3v11H4z" /><circle cx="12" cy="13" r="3.2" /></svg>
+);
 export const IconFolder = ({ size, style }: P) => (
   <svg {...s(size)} style={style} viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
 );

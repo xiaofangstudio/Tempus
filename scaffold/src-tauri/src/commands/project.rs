@@ -149,6 +149,21 @@ pub fn pick_open_file(title: String, exts: Vec<String>) -> Option<String> {
     dlg.pick_file().map(|p| p.to_string_lossy().to_string())
 }
 
+/* 多选文件（素材批量导入） */
+#[tauri::command]
+pub fn pick_open_files(title: String, exts: Vec<String>) -> Vec<String> {
+    let mut dlg = rfd::FileDialog::new().set_title(&title);
+    if !exts.is_empty() {
+        let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        dlg = dlg.add_filter("支持的素材", &refs);
+    }
+    dlg.pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
 fn walk_files(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let p = e.path();

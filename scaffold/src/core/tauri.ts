@@ -56,6 +56,8 @@ export const api = {
     invoke<string | null>('pick_save_file', { title, defaultName, ext }),
   pickOpenFile: (title: string, ext: string) =>
     invoke<string | null>('pick_open_file', { title, exts: ext ? [ext] : [] }),
+  pickOpenFiles: (title: string, exts: string[]) =>
+    invoke<string[]>('pick_open_files', { title, exts }),
   projectExportZip: (projectDir: string, outPath: string, password?: string | null) =>
     invoke<void>('project_export_zip', { projectDir, outPath, password: password ?? null }),
   projectImportZip: (zipPath: string, destDir: string) => invoke<string>('project_import_zip', { zipPath, destDir }),
@@ -100,6 +102,21 @@ export const api = {
     /** 断点重续：默认 true，复用上次未完成的分段 */
     resume?: boolean;
   }) => invoke<string>('render_export', { req }),
+  /** 当前帧无损 PNG：独立无头 Edge 截一张，自动带上工程素材表 */
+  renderStill: (o: {
+    projectDir: string;
+    html: string;
+    comp: CompInfo;
+    frame: number;
+    outPath: string;
+  }) => invoke<string>('render_still', {
+    req: {
+      html: o.html, comp: o.comp, outPath: o.outPath, crf: 20,
+      projectDir: o.projectDir
+    },
+    frame: o.frame,
+    outPath: o.outPath
+  }),
   renderCancel: () => invoke<void>('render_cancel'),
   renderProbe: (o: {
     projectDir: string; html: string; comp: CompInfo; crf: number;
@@ -126,9 +143,14 @@ export const api = {
   skillsList: () => invoke<{ name: string; file: string; desc: string }[]>('skills_list'),
   skillsRead: (file: string) => invoke<string>('skills_read', { file }),
 
-  mcpStart: (port: number, projectDir: string) => invoke<number>('mcp_start', { port, projectDir }),
+  mcpStart: (port: number, projectDir: string) => invoke<{ port: number; token: string }>('mcp_start', { port, projectDir }),
   mcpStop: () => invoke<void>('mcp_stop'),
-  mcpStatus: () => invoke<{ running: boolean; port: number }>('mcp_status'),
+  mcpStatus: () => invoke<{ running: boolean; port: number; token: string }>('mcp_status'),
+  appLog: (level: string, scope: string, message: string, detail?: string) => invoke<void>('app_log', { level, scope, message, detail }),
+  /** AI 实况跟随：把主窗口从最小化/后台拉到前台 */
+  appFocus: () => invoke<void>('app_focus'),
+  logsInfo: () => invoke<{ dir: string; lastCrash: { path: string; text: string } | null }>('logs_info'),
+  logsOpen: () => invoke<void>('logs_open'),
   /** 回话：MCP 有些能力只有前端能做（模板、localStorage），做完用它把结果送回后端 */
   mcpRespond: (id: number, payload: string) => invoke<void>('mcp_respond', { id, payload }),
   setCompositions: (comps: CompInfo[], marks: Mark[], docs: Record<string, string>, projectDir: string) =>

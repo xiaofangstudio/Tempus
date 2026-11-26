@@ -2,7 +2,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, use
 import type { CompInfo } from '../core/types';
 import { ratioLabel } from '../core/frame';
 import { AudioScope, type ScopeFile } from './AudioScope';
-import { IconPlay, IconPause, IconLoop, IconStepBack, IconStepFwd, IconPrev, IconNext, IconZoomIn, IconZoomOut, IconFit, IconFocus, IconClose, IconVolume, IconVolumeMute } from '../ui/icons';
+import { IconPlay, IconPause, IconLoop, IconStepBack, IconStepFwd, IconPrev, IconNext, IconZoomIn, IconZoomOut, IconFit, IconFocus, IconClose, IconVolume, IconVolumeMute, IconCamera } from '../ui/icons';
 
 /* 双监视器：上面是画面监视器（iframe srcdoc 实时渲染，尺寸随合成画幅），
  * 下面是音频示波器（长条、无画幅比例、真实波形）。两者共用同一个播放头。 */
@@ -28,6 +28,9 @@ type Props = {
   onStep: (d: number) => void;
   onSeek: (f: number) => void;
   onToggleLoop: () => void;
+  /** 导出当前帧 PNG（无头 Edge 无损截一张） */
+  onStill?: () => void;
+  stillBusy?: boolean;
 };
 
 function timecode(frame: number, fps: number): string {
@@ -39,7 +42,7 @@ function timecode(frame: number, fps: number): string {
 }
 
 export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane(
-  { srcDoc, onReady, frame, playing, loop, comp, audioFiles, audioFailed, onTogglePlay, onStep, onSeek, onToggleLoop }, ref
+  { srcDoc, onReady, frame, playing, loop, comp, audioFiles, audioFailed, onTogglePlay, onStep, onSeek, onToggleLoop, onStill, stillBusy }, ref
 ) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -239,6 +242,11 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
           onClick={() => setMode('actual')}
         >100%</button>
         {comp && <span className="zoom-dim mono" title={zoomTitle}>{comp.width}×{comp.height} · {ratioLabel(comp.width, comp.height)}</span>}
+        {onStill && (
+          <button className="icon-btn" title="导出当前帧 PNG（无损）" disabled={stillBusy || !comp} onClick={onStill}>
+            <IconCamera size={15} />
+          </button>
+        )}
         <div style={{ flex: 1 }} />
         {btn(<IconFocus size={14} />, focus, '专注模式（Esc 退出）', () => setFocus((v) => !v), 'focus')}
         <div className="vline" />

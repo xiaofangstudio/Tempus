@@ -151,7 +151,7 @@ export function AudioScope({ files, fps, durationFrames, frame, onSeek, failed }
       ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
       ctx.textBaseline = 'middle';
       const msg = files.length === 0
-        ? '工程里还没有音频 —— 把 mp3 / wav 放进工程目录（assets/），或在资源管理器里拖进来'
+        ? '还没有音频：把 mp3 / wav 放进 assets/，或直接拖进来'
         : loading ? '正在解码波形……' : '音频解码失败（格式不被浏览器支持？）';
       ctx.fillText(msg, 12, mid - 10);
       return;

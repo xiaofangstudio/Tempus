@@ -46,6 +46,8 @@ export function SettingsPanel({ projectDir, getSmokeDoc }: Props) {
   } | null>(null);
   const [doctor, setDoctor] = useState<DoctorItem[] | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [logs, setLogs] = useState<{ dir: string; lastCrash: { path: string; text: string } | null } | null>(null);
+  const [logMsg, setLogMsg] = useState('');
 
   /* —— 工程密码 —— */
   const [sec, setSec] = useState<SecurityStatus | null>(null);
@@ -141,8 +143,16 @@ export function SettingsPanel({ projectDir, getSmokeDoc }: Props) {
     api.sysInfo()
       .then((d) => { if (alive) setDev(d); })
       .catch(() => { /* 拿不到就显示 — */ });
+    api.logsInfo()
+      .then((v) => { if (alive) setLogs(v); })
+      .catch(() => {});
     return () => { alive = false; };
   }, []);
+
+  const refreshLogs = async (): Promise<void> => {
+    setLogMsg('');
+    try { setLogs(await api.logsInfo()); } catch (e) { setLogMsg(String(e)); }
+  };
 
   const patch = (p: Partial<Settings>): void => {
     const next = saveSettings(p);
@@ -200,6 +210,18 @@ export function SettingsPanel({ projectDir, getSmokeDoc }: Props) {
           <div className="set-row">
             <span className="set-name">自动保存</span>
             <Switch on={s.autoSave} onChange={(v) => patch({ autoSave: v })} />
+          </div>
+        </div>
+
+        <div className="set-group">
+          <div className="set-label">AI 实况</div>
+          <div className="set-row">
+            <span className="set-name">AI 实况跟随</span>
+            <Switch on={s.aiFollow} onChange={(v) => patch({ aiFollow: v })} />
+          </div>
+          <div className="set-hint">
+            AI 经 MCP 改文件时，把 Tempus 拉到前台、切到那个文件，并用绿色 <b>+</b> / 红色 <b>−</b> 闪一下增删。
+            回放只读，5 秒后或点任意位置自动收起。
           </div>
         </div>
 
@@ -396,6 +418,39 @@ export function SettingsPanel({ projectDir, getSmokeDoc }: Props) {
             <div className="set-hint doctor-warn">
               有项目没过：先看「试渲 3 帧」那条的明细，里面带 ffmpeg 原始报错，照着改就行。
             </div>
+          )}
+        </div>
+
+        <div className="set-group">
+          <div className="set-label">诊断 / 崩溃日志</div>
+          <div className="set-hint">
+            前端异常、React 渲染异常、后端 panic 都会自动写成本机日志；闪退后先来这里。
+          </div>
+          <div className="mono" style={{ fontSize: 11, color: 'var(--txt2)', wordBreak: 'break-all', marginBottom: 8 }}>
+            {logs?.dir ?? '读取中……'}
+          </div>
+          <div className="set-row">
+            <span className="set-name">日志目录</span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button className="btn ghost small" onClick={() => void api.logsOpen().catch((e) => setLogMsg(String(e)))}>打开文件夹</button>
+              <button className="btn ghost small" onClick={() => void refreshLogs()}>刷新</button>
+            </div>
+          </div>
+          {logMsg && <div className="set-hint">{logMsg}</div>}
+          {logs?.lastCrash ? (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <b style={{ color: 'var(--danger, #e5484d)', fontSize: 12 }}>上次崩溃</b>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--txt3)', wordBreak: 'break-all' }}>{logs.lastCrash.path}</span>
+              </div>
+              <pre className="mono" style={{
+                marginTop: 6, maxHeight: 150, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all',
+                fontSize: 10.5, lineHeight: 1.55, background: 'var(--field)', border: '1px solid var(--line)',
+                borderRadius: 8, padding: 8, color: 'var(--txt2)'
+              }}>{logs.lastCrash.text.slice(0, 2000)}</pre>
+            </div>
+          ) : (
+            <div className="set-hint" style={{ marginTop: 6 }}>没有崩溃记录。</div>
           )}
         </div>
 

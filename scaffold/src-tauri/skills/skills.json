@@ -1,6 +1,46 @@
 {
   "skills": [
     {
+      "name": "Remotion 官方最佳实践（总纲）",
+      "file": "remotion-official.md",
+      "desc": "整理自 remotion-dev/skills：帧纯函数、最小帧订阅、内联插值、禁 CSS 动画、素材/时间/性能/验收总纲。"
+    },
+    {
+      "name": "从一句话到可渲染的片",
+      "file": "remotion-create.md",
+      "desc": "创作前先定片长/画幅/观众/卖点/分镜表/素材，给出工程结构、入口骨架、写作顺序与常见返工原因。"
+    },
+    {
+      "name": "Remotion Markup 写法（Tempus 适配）",
+      "file": "remotion-markup.md",
+      "desc": "布局、字号、安全区、动画写法、背景质感、图片/音频与 6 个高频错误，直接把 Remotion 写法落到 Tempus。"
+    },
+    {
+      "name": "序列、时间边界与转场",
+      "file": "remotion-sequencing.md",
+      "desc": "Sequence/Series/Freeze 的时间边界、局部帧号、重叠转场、硬切与节奏经验。"
+    },
+    {
+      "name": "字幕与逐词高亮",
+      "file": "remotion-captions.md",
+      "desc": "Caption 数据结构、帧号换算、逐词卡拉 OK、安全区与停留时长，含可直接改的代码。"
+    },
+    {
+      "name": "动效手感：让画面不像 PPT",
+      "file": "remotion-motion.md",
+      "desc": "综合社区 Remotion 动效 Skill：错峰、弹簧、镜头动机、质感三件套与验收方法。"
+    },
+    {
+      "name": "性能：写不卡的动画",
+      "file": "remotion-performance.md",
+      "desc": "最小帧订阅、静态数据、只动合成属性、图片解码、并行渲染，以及 Tempus 桌面端的不卡策略。"
+    },
+    {
+      "name": "出片验收 12 项",
+      "file": "remotion-delivery.md",
+      "desc": "交付前逐项检查画面、时间、文件与 Tempus 抽帧/导出顺序，避免首帧空图、字幕被切、音画不同步。"
+    },
+    {
       "name": "音频：用写代码的方式做声音",
       "file": "audio.md",
       "desc": "Audio 组件的全部参数、逐帧音量包络（淡入淡出/打击感/自动闪避）、多轨混音、预览与离线混音的差异，以及三条纪律。"

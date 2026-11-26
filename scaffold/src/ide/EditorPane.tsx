@@ -31,7 +31,13 @@ import {
 
 setupMonacoTypes();
 
-export type DiffSpec = { title: string; base: string; current: string; lang: string };
+export type DiffSpec = {
+  title: string; base: string; current: string; lang: string;
+  /** 内联 diff：删除行在新增行上方，红/绿更接近 Copilot 的改法 */
+  inline?: boolean;
+  /** AI 改动回放：5 秒后或点任意处自动收起 */
+  transient?: boolean;
+};
 export type OutlineItem = { name: string; kind: string; line: number };
 
 export type EditorHandle = {
@@ -52,12 +58,16 @@ export type EditorHandle = {
   getOutline: () => OutlineItem[];
   /** 从磁盘重读文件内容（外部工具如 MCP 改写文件后调用） */
   reloadFile: (path: string) => Promise<void>;
+  /** AI 实况：切到目标文件，并用内联 diff 闪一下增删（只读、自动收起） */
+  showAiChange: (o: { path: string; base: string; current: string; lang?: string }) => Promise<void>;
   /** 把焦点交还编辑器（菜单栏 / 工具栏点击后用） */
   focus: () => void;
   /** 全选当前文件 */
   selectAll: () => void;
   /** 扩大选区（智能选择，等同 Shift+Alt+→） */
   expandSelection: () => void;
+  /** 把代码插到当前选区（素材面板「插入代码」用） */
+  insertSnippet: (text: string) => boolean;
 };
 
 type Props = {
@@ -129,6 +139,8 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
   const modelPathRef = useRef<Map<monaco.editor.ITextModel, string>>(new Map());
   const saveTimers = useRef<Map<string, number>>(new Map());
   const autoSaveRef = useRef(false);
+  /** 外部写入（MCP/磁盘重读）时压住「变脏 + 自动保存」回调，避免自己的改动被当成用户输入 */
+  const externalRef = useRef(false);
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
 
@@ -237,6 +249,7 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
       readOnly: true,
       fontSize: 13,
       renderSideBySide: true,
+      renderIndicators: true,
       minimap: { enabled: false },
       scrollBeyondLastLine: false
     });
@@ -345,6 +358,7 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
           modelsRef.current.set(path, model);
           modelPathRef.current.set(model, path);
           model.onDidChangeContent(() => {
+            if (externalRef.current) return;
             bumpDirty(path, true);
             if (autoSaveRef.current) {
               const t = saveTimers.current.get(path);
@@ -378,10 +392,19 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
     if (!d) return;
     const prev = d.getModel();
     setDiffSpec(spec);
+    d.updateOptions({
+      renderSideBySide: !spec.inline,
+      renderIndicators: true,
+      ignoreTrimWhitespace: false
+    });
     d.setModel({ original, modified });
     if (prev) {
       prev.original.dispose();
       prev.modified.dispose();
+    }
+    if (spec.inline) {
+      /* 内联模式先滚到第一处改动，AI 改的那几行不用用户自己找 */
+      window.setTimeout(() => { try { d.revealFirstDiff(); } catch { /* 忽略 */ } }, 60);
     }
   }, []);
 
@@ -394,6 +417,45 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
     }
     setDiffSpec(null);
   }, []);
+
+  /* AI 实况跟随：
+   * 1) 先把目标文件切到编辑器（就像有人点了这个标签）
+   * 2) 用内联 diff 把「删了什么、加了什么」闪给用户看
+   * 3) diff 只读，5 秒后或点任意位置自动回到正常编辑 */
+  const showAiChange = useCallback(async (o: {
+    path: string;
+    base: string;
+    current: string;
+    lang?: string;
+  }): Promise<void> => {
+    await openFile(o.path);
+    const m = modelsRef.current.get(o.path);
+    if (m && m.getValue() !== o.current) {
+      externalRef.current = true;
+      try { m.setValue(o.current); } finally { externalRef.current = false; }
+      bumpDirty(o.path, false);
+    }
+    openDiff({
+      title: `${o.path.split(/[\\/]/).pop() ?? '文件'} · AI 改动`,
+      base: o.base,
+      current: o.current,
+      lang: o.lang ?? langOf(o.path),
+      inline: true,
+      transient: true
+    });
+  }, [openFile, openDiff, bumpDirty]);
+
+  /* AI diff 到点自动收起；任何点击都算「用户回来了」，立刻让位给正常编辑 */
+  useEffect(() => {
+    if (!diffSpec?.transient) return;
+    const timer = window.setTimeout(() => closeDiff(), 5000);
+    const onDown = (): void => closeDiff();
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [diffSpec, closeDiff]);
 
   const closeTab = useCallback((path: string): void => {
     setTabs((t) => {
@@ -456,11 +518,28 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
     try {
       const text = await api.fsRead(path);
       if (model.getValue() !== text) {
-        model.setValue(text);
+        externalRef.current = true;
+        try { model.setValue(text); } finally { externalRef.current = false; }
         bumpDirty(path, false);
       }
     } catch { /* 文件可能已被删除，保留缓冲内容 */ }
   }, [bumpDirty]);
+
+  const insertSnippet = useCallback((text: string): boolean => {
+    const ed = edRef.current;
+    const model = ed?.getModel();
+    if (!ed || !model) return false;
+    const sel = ed.getSelection();
+    if (sel) ed.pushUndoStop();
+    ed.executeEdits('tempus-asset', [{
+      range: sel ?? new monaco.Range(1, 1, 1, 1),
+      text,
+      forceMoveMarkers: true
+    }]);
+    ed.pushUndoStop();
+    ed.focus();
+    return true;
+  }, []);
 
   /* 供文件树 / Git / 搜索 / 大纲面板调用 */
   useEffect(() => {
@@ -471,16 +550,18 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
       openDiff,
       closeDiff,
       reloadFile,
+      showAiChange,
       focus: () => edRef.current?.focus(),
       selectAll: () => { edRef.current?.focus(); edRef.current?.trigger('menu', 'editor.action.selectAll', null); },
       expandSelection: () => { edRef.current?.focus(); edRef.current?.trigger('menu', 'editor.action.smartSelect.expand', null); },
+      insertSnippet,
       dirtyCount: () => dirtyRef.current.size,
       undo, redo, format, find, replace, gotoLine,
       getActiveFile, getActiveText, getOutline
     };
     return () => { delete bus.current.editor; };
-  }, [bus, openFile, closeTab, saveAll, openDiff, closeDiff, reloadFile,
-      undo, redo, format, find, replace, gotoLine, getActiveFile, getActiveText, getOutline]);
+  }, [bus, openFile, closeTab, saveAll, openDiff, closeDiff, reloadFile, showAiChange,
+      undo, redo, format, find, replace, gotoLine, getActiveFile, getActiveText, getOutline, insertSnippet]);
 
   const hasDirty = dirty.size > 0;
 
@@ -571,7 +652,11 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
         <div className="editor-host" ref={hostRef} style={{ display: diffSpec ? 'none' : 'block', height: '100%' }} />
         <div className="editor-host" ref={diffHostRef} style={{ display: diffSpec ? 'block' : 'none', height: '100%' }} />
         {diffSpec && (
-          <div className="diff-hint">对比视图（只读）：左侧基线，右侧当前内容。关闭标签返回编辑。</div>
+          <div className={`diff-hint ${diffSpec.transient ? 'ai' : ''}`}>
+            {diffSpec.transient
+              ? 'AI 改动回放 · 绿 + / 红 − · 5 秒或点击收起'
+              : '对比视图（只读）：左侧基线，右侧当前内容。关闭标签返回编辑。'}
+          </div>
         )}
       </div>
       {(status || hasDirty) && (

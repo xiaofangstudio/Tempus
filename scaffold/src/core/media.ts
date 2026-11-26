@@ -12,7 +12,12 @@ import { api } from './tauri';
 
 export const AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba|aiff?)$/i;
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
+export const VIDEO_EXT = /\.(mp4|webm)$/i;
+export const FONT_EXT = /\.(woff2?|ttf|otf)$/i;
 export const MEDIA_EXT = /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba|aiff?|png|jpe?g|gif|webp|avif|bmp|svg|mp4|webm|woff2?|ttf|otf)$/i;
+
+export type MediaKind = 'image' | 'audio' | 'video' | 'font';
+export type MediaEntry = { rel: string; abs: string; name: string; size: number; kind: MediaKind };
 
 const MAX_FILE = 64 * 1024 * 1024;   // 单素材上限 64MB
 const MAX_FILES = 80;                // 单工程最多挂 80 个素材
@@ -64,10 +69,18 @@ export function peekUrl(absPath: string): string {
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'target', '.tempus', '.cache', 'public', 'src-tauri']);
 
-/** 递归扫描工程里的素材文件，返回相对路径列表（正斜杠） */
-export async function listMedia(projectDir: string, maxDepth = 4): Promise<string[]> {
+export function mediaKind(rel: string): MediaKind | null {
+  if (AUDIO_EXT.test(rel)) return 'audio';
+  if (IMAGE_EXT.test(rel)) return 'image';
+  if (VIDEO_EXT.test(rel)) return 'video';
+  if (FONT_EXT.test(rel)) return 'font';
+  return null;
+}
+
+/** 递归扫描工程里的素材文件（含大小与类型），供素材面板与预览素材表共用 */
+export async function listMediaEntries(projectDir: string, maxDepth = 4): Promise<MediaEntry[]> {
   const root = projectDir.replace(/[\\/]+$/, '').replace(/\\/g, '/');
-  const out: string[] = [];
+  const out: MediaEntry[] = [];
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > maxDepth || out.length >= MAX_FILES) return;
     let list: { name: string; isDir: boolean; size: number }[];
@@ -77,14 +90,28 @@ export async function listMedia(projectDir: string, maxDepth = 4): Promise<strin
       if (e.isDir) {
         if (SKIP_DIRS.has(e.name) || e.name.startsWith('.')) continue;
         await walk(dir + '/' + e.name, depth + 1);
-      } else if (MEDIA_EXT.test(e.name) && (e.size || 0) <= MAX_FILE) {
-        const full = dir + '/' + e.name;
-        out.push(full.replace(root + '/', ''));
+      } else {
+        const kind = mediaKind(e.name);
+        if (kind && (e.size || 0) <= MAX_FILE) {
+          const full = dir + '/' + e.name;
+          out.push({
+            rel: full.replace(root + '/', ''),
+            abs: full,
+            name: e.name,
+            size: e.size || 0,
+            kind
+          });
+        }
       }
     }
   };
   await walk(root, 0);
   return out;
+}
+
+/** 递归扫描工程里的素材文件，返回相对路径列表（正斜杠） */
+export async function listMedia(projectDir: string, maxDepth = 4): Promise<string[]> {
+  return (await listMediaEntries(projectDir, maxDepth)).map((e) => e.rel);
 }
 
 /** 一次性把所有素材转成 blob URL，返回「相对路径 → URL」表（注入 iframe 用） */
@@ -104,6 +131,33 @@ export async function buildMediaTable(
     if (done % 4 === 0 || done === rels.length) onProgress?.(done, rels.length);
   }
   return table;
+}
+
+/** 把系统里的素材拷进工程的 assets/（重名自动加序号，不覆盖已有文件） */
+export async function importMediaFiles(projectDir: string, paths: string[]): Promise<{ ok: number; failed: number }> {
+  const media = paths.filter((p) => MEDIA_EXT.test(p));
+  if (!media.length) return { ok: 0, failed: 0 };
+  const destDir = projectDir.replace(/[\\/]+$/, '') + '/assets';
+  const exists = async (p: string): Promise<boolean> => {
+    try { await api.fsRead(p); return true; } catch { return false; }
+  };
+  let ok = 0;
+  let failed = 0;
+  for (const src of media) {
+    const baseName = src.split(/[\\/]/).pop() ?? 'asset';
+    let name = baseName;
+    let i = 1;
+    while (await exists(destDir + '/' + name)) {
+      name = baseName.replace(/(\.[^.]+)$/, `-${i}$1`);
+      i++;
+    }
+    try {
+      const b64 = await api.fsReadBytes(src);
+      await api.fsWriteBytes(destDir + '/' + name, b64);
+      ok++;
+    } catch { failed++; }
+  }
+  return { ok, failed };
 }
 
 export function revokeAll(): void {

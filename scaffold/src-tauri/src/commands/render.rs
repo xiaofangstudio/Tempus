@@ -288,6 +288,14 @@ impl Cdp {
         Ok(r.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(serde_json::Value::Null))
     }
 
+    fn eval_async(&mut self, expr: &str) -> Result<serde_json::Value, String> {
+        let r = self.send(
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
+        )?;
+        Ok(r.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(serde_json::Value::Null))
+    }
+
     /* 截图：默认 JPEG 高质量。1080p PNG 每帧 1~3MB 且编码慢，
      * 通过 CDP websocket 传 base64 再让 ffmpeg 解 PNG 是逐帧渲染最大的一块开销；
      * JPEG q95 体积约 1/6，画质在 CRF 20 的成片里看不出差别。 */
@@ -420,6 +428,27 @@ fn inject_media_table(html: &str, project_dir: &str) -> String {
     }
     doc
 }
+
+/* 等当前帧的字体与图片真正解码完成再截图。
+ * 旧版只等 window.__ready（React 首帧提交），图片可能还在加载，导出片头会出现空图。
+ * 用 300ms 上限兜底：坏图/远程图不能把整条渲染拖死。 */
+const WAIT_MEDIA_JS: &str = r#"(async()=>{
+  try { await document.fonts.ready; } catch(e) {}
+  const imgs = Array.from(document.images || []);
+  await Promise.race([
+    Promise.all(imgs.map(img => {
+      if (img.complete) return (img.decode ? img.decode().catch(()=>{}) : Promise.resolve());
+      return new Promise(res => {
+        img.addEventListener('load', res, { once: true });
+        img.addEventListener('error', res, { once: true });
+      });
+    })),
+    new Promise(res => setTimeout(res, 300))
+  ]);
+  await new Promise(res => requestAnimationFrame(() => res(true)));
+  return true;
+})()"#;
+
 
 
 #[tauri::command]
@@ -876,6 +905,7 @@ fn render_blocking(
             if v == serde_json::json!(true) { break; }
             std::thread::sleep(Duration::from_millis(50));
         }
+        let _ = cdp.eval_async(WAIT_MEDIA_JS);
 
         // ffmpeg 管道
         let jpeg = req.fast_frames.unwrap_or(true);
@@ -928,6 +958,7 @@ fn render_blocking(
             let step = (|| -> Result<(), String> {
                 let seq = cdp.eval(&format!("(function(){{ window.__seek({}); return window.__seekSeq; }})()", f))?;
                 if seq.as_u64().is_none() { return Err("渲染页 __seek 未生效".into()); }
+                let _ = cdp.eval_async(WAIT_MEDIA_JS);
                 let img = cdp.screenshot(jpeg)?;
                 ff_in.write_all(&img).map_err(|e| {
                     format!("写入 ffmpeg 管道失败（编码器很可能已退出：{}）。{}\n",
@@ -974,6 +1005,131 @@ fn render_blocking(
     })();
 
     cleanup(&mut browser_child);
+    result
+}
+
+
+#[tauri::command]
+pub async fn render_still(
+    _app: AppHandle,
+    req: RenderReq,
+    frame: u32,
+    out_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cancel = AtomicBool::new(false);
+        render_still_blocking(&cancel, req, frame, &out_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* MCP 同步入口：导出单帧 PNG */
+pub fn render_still_sync(req: RenderReq, frame: u32, out_path: &str) -> Result<String, String> {
+    let cancel = AtomicBool::new(false);
+    render_still_blocking(&cancel, req, frame, out_path)
+}
+
+fn render_still_blocking(    cancel: &AtomicBool,
+    req: RenderReq,
+    frame: u32,
+    out_path: &str,
+) -> Result<String, String> {
+    let total = req.comp.duration_in_frames.max(1);
+    let f = frame.min(total - 1);
+    let (browser, _) = find_browser().ok_or_else(|| {
+        "未找到 Edge 或 Chrome（Windows 10/11 自带 Edge，请勿卸载）。导出依赖它截图。".to_string()
+    })?;
+    let session = std::env::temp_dir().join(format!(
+        "tempus-still-{}-{}", std::process::id(), next_seq()
+    ));
+    let _ = std::fs::remove_dir_all(&session);
+    std::fs::create_dir_all(&session).map_err(|e| e.to_string())?;
+    let page = session.join("page.html");
+    std::fs::write(&page, inject_media_table(&req.html, &req.project_dir)).map_err(|e| e.to_string())?;
+    let profile = session.join("profile");
+    std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+    let port = next_port();
+
+    let mut child = Command::new(&browser)
+        .args([
+            "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions", "--disable-sync", "--disable-default-apps",
+            "--disable-component-update", "--disable-background-networking",
+            "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion,Translate,BackForwardCache,MediaRouter,OptimizationHints,AutofillServerCommunication",
+            "--force-color-profile=srgb", "--mute-audio", "--hide-scrollbars",
+            "--force-device-scale-factor=1", "--allow-file-access-from-files",
+            "--remote-allow-origins=*",
+            &format!("--remote-debugging-port={}", port),
+            &format!("--user-data-dir={}", profile.to_string_lossy()),
+            &format!("--window-size={},{}", req.comp.width, req.comp.height),
+            "about:blank",
+        ])
+        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动浏览器失败：{}", e))?;
+
+    let result = (|| -> Result<String, String> {
+        let http_base = format!("http://127.0.0.1:{}", port);
+        let mut ws_url = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::SeqCst) { return Err("已取消".into()); }
+            if let Ok(body) = mini_get(&format!("{}/json/list", http_base)) {
+                if let Ok(list) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(pages) = list.as_array() {
+                        for t in pages {
+                            if t.get("type").and_then(|x| x.as_str()) == Some("page") {
+                                if let Some(u) = t.get("webSocketDebuggerUrl").and_then(|x| x.as_str()) {
+                                    ws_url = Some(u.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if ws_url.is_some() { break; }
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let ws_url = ws_url.ok_or_else(|| "浏览器 DevTools 未就绪（headless 模式可能不被支持，请更新 Edge）".to_string())?;
+        let mut cdp = Cdp::connect(&ws_url)?;
+        let _ = cdp.send("Page.enable", serde_json::json!({}));
+        cdp.send("Emulation.setDeviceMetricsOverride", serde_json::json!({
+            "width": req.comp.width, "height": req.comp.height,
+            "deviceScaleFactor": 1, "mobile": false
+        }))?;
+        let page_url = format!("file:///{}", page.to_string_lossy().replace('\\', "/"));
+        cdp.send("Page.navigate", serde_json::json!({ "url": page_url }))?;
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if cancel.load(Ordering::SeqCst) { return Err("已取消".into()); }
+            if Instant::now() > deadline { return Err("渲染页加载超时".into()); }
+            if cdp.eval("window.__ready === true")? == serde_json::json!(true) { break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let seq = cdp.eval(&format!("(function(){{ window.__seek({}); return window.__seekSeq; }})()", f))?;
+        if seq.as_u64().is_none() { return Err("渲染页 __seek 未生效".into()); }
+        let _ = cdp.eval_async(WAIT_MEDIA_JS);
+        let png = cdp.screenshot(false)?;
+        if let Some(parent) = Path::new(out_path).parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(out_path, png).map_err(|e| e.to_string())?;
+        Ok(out_path.to_string())
+    })();
+
+    let _ = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&session);
     result
 }
 
@@ -1249,3 +1405,57 @@ pub fn video_concat(paths: Vec<String>, out: String, audio_path: Option<String>)
     let _ = std::fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[cfg(test)]
+mod media_injection_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("tempus-test-{}-{}-{}", tag, std::process::id(), n));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn file_url_percent_encodes_space_and_unicode() {
+        let u = file_url(Path::new("D:/我的 素材/a.png"));
+        assert!(u.starts_with("file:///D:/"));
+        assert!(u.contains("%20"));
+        assert!(u.contains("%E6%88%91"), "中文应转成 UTF-8 百分号编码：{}", u);
+        assert!(!u.contains(' '));
+    }
+
+    #[test]
+    fn export_table_scans_assets_and_skips_node_modules() {
+        let root = temp_root("media");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/a b.png"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/ignore.png"), b"x").unwrap();
+
+        let table = export_media_table(&root.to_string_lossy());
+        assert!(table.contains_key("assets/a b.png"));
+        assert!(!table.contains_key("node_modules/ignore.png"));
+        assert!(table.get("assets/a b.png").and_then(|v| v.as_str()).unwrap().contains("%20"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn injection_replaces_preview_blob_table_before_vendor() {
+        let root = temp_root("inject");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/cover.png"), b"x").unwrap();
+        let html = r#"<html><head><script>window.__MEDIA={"assets/cover.png":"blob:http://x"};</script><script>vendor</script></head><body></body></html>"#;
+
+        let out = inject_media_table(html, &root.to_string_lossy());
+        assert!(!out.contains("blob:http://x"), "旧的预览 blob 表必须被剥掉");
+        assert!(out.contains("file:///"), "必须注入 file:/// 素材表");
+        let media_pos = out.find("window.__MEDIA=").unwrap();
+        let vendor_pos = out.find("<script>vendor</script>").unwrap();
+        assert!(media_pos < vendor_pos, "素材表必须在 vendor 之前生效");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
