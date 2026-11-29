@@ -226,7 +226,7 @@ fn handle_rpc(app: &tauri::AppHandle, msg: Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "tempus", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Tempus 编码动效工作室：人写/机写 React 场景代码，逐帧渲染成 MP4。写场景前先 read_skill『tempus-api.md』；动效方法论用 list_skills / read_skill 获取。write_file 会自动触发应用内预览重编译；开启『AI 实况跟随』时还会把应用拉到前台并回放增删。"
+                "instructions": "Tempus 编码动效工作室：人写/机写 React 场景代码，逐帧渲染成 MP4。写场景前先 read_skill『tempus-api.md』；动效方法论用 list_skills / read_skill 获取。音乐卡点必须先 analyze_audio：它会返回 BPM、每拍/每个音头的准确视频帧号；用这些帧写 Sequence.from，禁止猜 BPM。write_file 会自动触发应用内预览重编译；开启『AI 实况跟随』时还会把应用拉到前台并回放增删。"
             })
         }
         // MCP 协议要求 tools 是数组；TOOLS 常量为了给界面展示存的是 JSON 文本
@@ -383,6 +383,30 @@ fn tool_call(app: &tauri::AppHandle, state: &tauri::State<AppState>, msg: &Value
             let mut assets = Vec::new();
             walk_assets(&root, &root, 0, &mut assets);
             Ok(json!({ "assets": assets }).to_string())
+        }
+        "analyze_audio" => {
+            /* AI 的耳朵：交给前端 WebAudio 解码（mp3/m4a/flac 都走系统解码器），
+             * 返回 BPM、拍点、音头、波形与三频段能量，帧号按目标合成帧率算好。 */
+            let rel = args.get("path").and_then(|p| p.as_str()).ok_or("缺少 path（工程内音频相对路径）")?;
+            let norm = rel.replace('\\', "/");
+            let p = safe_join(&root, &norm)?;
+            if !p.is_file() { return Err(format!("音频不存在：{}", rel)); }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if asset_kind(name) != Some("audio") {
+                return Err(format!("不是支持的音频格式：{}", name));
+            }
+            let fps = args.get("fps").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+                std::fs::read_to_string(root.join("project.json")).ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.get("fps").and_then(|f| f.as_u64()))
+                    .unwrap_or(30)
+            }).clamp(1, 120);
+            let bpm_hint = args.get("bpm_hint").and_then(|v| v.as_f64());
+            let res = ask_frontend(
+                app, state, "analyze_audio",
+                json!({ "path": norm, "fps": fps, "bpm_hint": bpm_hint }), 40,
+            )?;
+            Ok(res.to_string())
         }
         "import_asset" => {
             let source = args.get("source_path").and_then(|p| p.as_str()).ok_or("缺少 source_path（系统绝对路径）")?;
@@ -724,6 +748,7 @@ const TOOLS: &str = r#"[
   { "name": "set_theme", "description": "切换界面主题（浅色 / 暗色）。theme: light / dark / toggle（默认 toggle）", "inputSchema": { "type": "object", "properties": { "theme": { "type": "string", "enum": ["light", "dark", "toggle"] } } } },
   { "name": "sequencer_render", "description": "多段合并渲染（等价界面里的「序列器」）：按 comp_ids 给定顺序逐段渲染再拼接成一条成片。out_path 可选（默认 工程/out/sequence-<时间戳>.mp4）；crf 默认 20；parallel 为并行路数（1~8）；audio_path 可选，整条铺满。阻塞直到完成。", "inputSchema": { "type": "object", "properties": { "comp_ids": { "type": "array", "items": { "type": "string" } }, "out_path": { "type": "string" }, "crf": { "type": "number" }, "parallel": { "type": "number" }, "audio_path": { "type": "string" } }, "required": ["comp_ids"] } },
   { "name": "list_assets", "description": "列出工程素材（图片/音频/视频/字体），返回相对路径、类型与字节大小；用 staticFile(\"相对路径\") 引用", "inputSchema": { "type": "object", "properties": {} } },
+  { "name": "analyze_audio", "description": "AI 的耳朵：分析工程内音频并返回 BPM、置信度、拍点（秒+视频帧号+小节拍序）、强拍、音头 onsets、480 点波形、低频/中频/高频能量（每 0.5 秒一点）。做音乐卡点、转场、文字踩点前必须先调用；用 beatFrames / onsetFrames 写 Sequence.from，不要猜 BPM。fps 不传则读 project.json。", "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "工程内音频相对路径，如 assets/bgm.mp3" }, "fps": { "type": "number", "description": "目标视频帧率，默认工程 fps" }, "bpm_hint": { "type": "number", "description": "已知 BPM 时可传，避免半速/倍速误判" } }, "required": ["path"] } },
   { "name": "import_asset", "description": "把系统里的素材复制进工程（默认 assets/），返回可直接用的 staticFile 路径。source_path 必须是绝对路径；path 可选，缺省按原文件名；重名自动加序号", "inputSchema": { "type": "object", "properties": { "source_path": { "type": "string" }, "path": { "type": "string" } }, "required": ["source_path"] } },
   { "name": "delete_file", "description": "删除工程内普通文件（project.json 不可删）。assets 删除会同步刷新素材表；源码删除会触发重编译", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } },
   { "name": "rename_file", "description": "重命名/移动工程内文件（不覆盖已有目标，project.json 不可改）", "inputSchema": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] } },

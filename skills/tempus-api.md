@@ -130,8 +130,32 @@ mark(90, '副歌');     // 组件体内每帧执行是安全的，相同标记�
    一切位移透明度都由 `interpolate` / `spring` 直接算出来。
 6. React 状态只用于组织结构，不用于动画时间。
 
+## 音乐卡点（AI 必读）
+
+纯文本模型听不见声音。任何“跟着音乐切/文字踩鼓点/转场卡拍”的需求，**先调用 MCP 工具 `analyze_audio`**，不要靠猜 BPM 或数秒数。
+
+它返回：
+
+- `bpm` / `confidence`：置信度低于 0.35 时不要硬卡，改用 `onsets` 或让用户给 `bpm_hint`
+- `beats[]`：每个拍点的 `time`、`frame`、`frameFloor`、`frameCeil`、`deltaMs`、`strength`
+- `beatFrames[]`：最近帧号数组，直接抄进 `<Sequence from={…}>`
+- `onsets[]` / `onsetFrames[]`：真实音头（鼓点、重音），硬切优先用它
+- `downbeats[]`：每 4 拍的小节强拍，适合段落转折
+- `waveform` 与 `spectrum.low/mid/high`：低频鼓、中频人声、高频镲的能量走向
+
+写卡点时用帧号，不写秒：
+
+```tsx
+<Sequence from={beatFrames[8]} durationInFrames={beatFrames[12] - beatFrames[8]}>
+  <Chorus />
+</Sequence>
+```
+
+`<Audio>` 若用了 `startFrom` 或外层 `Sequence.from`，画面帧要加上同样的偏移。
+视频最小时间单位是一帧：`frameFloor` 保证画面不早于声音，`frameCeil` 保证不晚于声音。
+
 ## 内置依赖与限制
 
 - 可用依赖：`react`、`react-dom`、`tempus`（运行时）、`three`，以及工程内相对路径文件（.tsx/.ts/.jsx/.js/.css）。
 - 其余 npm 包未内置。css 直接 `import './x.css'` 会注入页面。
-- 导出：无头浏览器逐帧截图 + ffmpeg 编码 H.264 MP4；音频轨在路线图中。
+- 导出：无头浏览器逐帧截图 + ffmpeg 编码 H.264 MP4；音频轨由离线混音生成 WAV 后与画面合并。

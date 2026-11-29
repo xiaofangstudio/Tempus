@@ -3,6 +3,7 @@ import { api, listen } from '../core/tauri';
 import { compileProject, buildDocumentCached, primeProjectSources, dropProjectSource, putProjectSource } from '../core/compile';
 import { buildMediaTable, AUDIO_EXT, MEDIA_EXT, importMediaFiles } from '../core/media';
 import { mixTimelineWav, bytesToBase64, type AudioClip } from '../core/audio';
+import { analyzeAudio } from '../core/audioAnalysis';
 import type { ScopeFile } from './AudioScope';
 import type { CompInfo, Mark, ProjectMeta, RenderProgress } from '../core/types';
 import type { EditorHandle, DiffSpec } from '../ide/EditorPane';
@@ -92,6 +93,8 @@ export function Workspace({ projectDir, onExit }: Props) {
   const [exportOpen, setExportOpen] = useState(false);
   const [stillBusy, setStillBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  /** AI 每次改文件 +1 → 预览从 1:1 回到适应窗口，整块画幅都能看到 */
+  const [previewFitKey, setPreviewFitKey] = useState(0);
   const [sideTab, setSideTab] = useState<SideTab>('files');
   const [termOpen, setTermOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -517,6 +520,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       // AI 从 MCP 改了文件：内存源码缓存里的旧版本必须失效，否则预览会读旧码
       dropProjectSource(projectDir, full);
       bus.current.refreshTree?.();
+      setPreviewFitKey((k) => k + 1);
       if (loadSettings().aiFollow && typeof p !== 'string' && typeof p.new === 'string') {
         void api.appFocus().catch(() => { /* 窗口已最小化/无焦点权限时不影响编辑 */ });
         setToast(`AI 正在改 ${name} · 实时跟随`);
@@ -529,7 +533,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       } else {
         void bus.current.editor?.reloadFile(full);
       }
-      requestCompile();
+      requestCompile(0);
     });
     return () => { un.then((f) => f()).catch(() => {}); };
   }, [projectDir, requestCompile]);
@@ -664,14 +668,14 @@ export function Workspace({ projectDir, onExit }: Props) {
   /* MCP 请求桥：create_file（模板在前端）、set_theme（存在 localStorage）
    * 只有前端能做 —— 后端发事件等回话，这里处理完把结果送回去。 */
   useEffect(() => {
-    const un = listen<{ reqId: number; kind: string; args: Record<string, string> }>('mcp-request', (p) => {
+    const un = listen<{ reqId: number; kind: string; args: Record<string, unknown> }>('mcp-request', (p) => {
       const { reqId, kind, args } = p;
       void (async () => {
         try {
           let res: Record<string, unknown> = { ok: true };
           if (kind === 'create_file') {
             const k: 'visual' | 'audio' = args.kind === 'audio' ? 'audio' : 'visual';
-            const path = await createFile(k, args.path ?? 'untitled.tsx');
+            const path = await createFile(k, String(args.path ?? 'untitled.tsx'));
             res = { ok: true, path, kind: k };
             /* 新建文件也是一次 AI 改动：跟随开关开着就前台展示整段新增 */
             if (loadSettings().aiFollow) {
@@ -693,6 +697,24 @@ export function Workspace({ projectDir, onExit }: Props) {
             setThemeNow(next);
             setToast(`AI 把主题切成了${next === 'dark' ? '暗色' : '浅色'}`);
             res = { ok: true, theme: next, previous: cur };
+          } else if (kind === 'analyze_audio') {
+            /* AI 的耳朵：把工程内音频解码成频谱通量/音头/拍网格，再按当前合成帧率换算成帧号。
+             * 纯文本模型看不到波形，写卡点前必须拿这里的数字，而不是猜 BPM。 */
+            const rel = String(args.path ?? '').replace(/\\/g, '/');
+            if (!rel) throw new Error('缺少 path（工程内音频相对路径，如 assets/bgm.mp3）');
+            const root = projectDir.replace(/[\\/]+$/, '');
+            const abs = root + '/' + rel.replace(/^\/+/, '');
+            const hintedFps = Number(args.fps);
+            const activeFps = compsRef.current.find((c) => c.id === activeRef.current)?.fps;
+            const fps = Number.isFinite(hintedFps) && hintedFps > 0 ? hintedFps : (activeFps ?? 30);
+            const bpmHint = Number(args.bpm_hint);
+            setToast(`AI 正在听 ${rel.split('/').pop()} · 提取节拍`);
+            const analysis = await analyzeAudio(abs, {
+              fps,
+              bpmHint: Number.isFinite(bpmHint) && bpmHint > 0 ? bpmHint : undefined
+            });
+            setToast(`AI 听完 ${rel.split('/').pop()}：${analysis.bpm} BPM · ${analysis.beatCount} 拍 · 首拍第 ${analysis.beats[0]?.frame ?? 0} 帧`);
+            res = analysis as unknown as Record<string, unknown>;
           } else {
             setToast(`AI 发来一个不认识的请求：${kind}`);
             res = { ok: false, error: `前端不认识这个请求：${kind}` };
@@ -710,6 +732,12 @@ export function Workspace({ projectDir, onExit }: Props) {
   /* 这两个回调必须稳定：EditorPane 是 React.memo，若每次渲染都传新函数，
    * 播放时 30fps 的父级更新会把整个 Monaco 编辑器一起重渲染。 */
   const handleEditorSaved = useCallback(() => { requestCompile(); }, [requestCompile]);
+  /* 编辑器草稿实时上屏：不写盘、不进 undo 栈，只把最新文本塞进编译缓存并触发预览。
+   * requestCompile 自带 140ms 合并，连续敲字不会把 esbuild 打爆。 */
+  const handleDraftChange = useCallback((path: string, text: string) => {
+    putProjectSource(projectDir, path, text);
+    requestCompile();
+  }, [projectDir, requestCompile]);
   const handleNewFile = useCallback(() => { void newFile(); }, [newFile]);
   /* RightPanels 也是 memo，素材变更回调同样不能每帧新建 */
   const handleAssetsChanged = useCallback(() => { void afterAssetChange(); }, [afterAssetChange]);
@@ -1085,6 +1113,7 @@ export function Workspace({ projectDir, onExit }: Props) {
             <EditorPane
               projectDir={projectDir}
               onSaved={handleEditorSaved}
+              onDraftChange={handleDraftChange}
               onDirtyChange={setDirtyCount}
               onActiveChange={setActiveFile}
               onCursorChange={setCursor}
@@ -1112,6 +1141,7 @@ export function Workspace({ projectDir, onExit }: Props) {
                 ref={previewRef}
                 srcDoc={srcDoc}
                 reloadKey={reloadKey}
+                autoFitKey={previewFitKey}
                 onReady={handlePreviewReady}
                 frame={frame}
                 playing={playing}

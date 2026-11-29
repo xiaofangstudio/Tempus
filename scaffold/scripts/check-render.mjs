@@ -99,6 +99,14 @@ ck(/fn token_ok/.test(mcp) && /mcp_token/.test(read('src-tauri/src/lib.rs')) && 
 ck(/aiFollow: true/.test(settings) && /app_focus/.test(lib) && /appFocus/.test(tauri) &&
   /showAiChange/.test(read('src/ide/EditorPane.tsx')) && /"old": old/.test(mcp),
   'AI 实况跟随：开关、前台聚焦、切文件与 transient diff 回放已接通');
+ck(/onDraftChange/.test(read('src/ide/EditorPane.tsx')) && /handleDraftChange/.test(read('src/workspace/Workspace.tsx')) &&
+  /autoFitKey/.test(read('src/workspace/PreviewPane.tsx')) && /previewFitKey/.test(read('src/workspace/Workspace.tsx')) &&
+  /ResizeObserver loop/.test(read('src/App.tsx')),
+  '实时预览：草稿直接进编译缓存，AI 改完预览自动回适应窗口');
+ck(/analyze_audio/.test(mcp) && /analyzeAudio/.test(read('src/workspace/Workspace.tsx')) &&
+  /FFT_SIZE/.test(read('src/core/audioAnalysis.ts')) && /beatFrames/.test(read('src/core/audioAnalysis.ts')) &&
+  /音乐卡点/.test(read('../skills/tempus-api.md')) && /提供 18 个工具/.test(read('src/workspace/RightPanels.tsx')),
+  'AI 音频卡点：analyze_audio 全链路 + 帧号输出 + 技能纪律');
 
 /* ⑥ MCP 工具表是手写原始字符串，JSON 写错 = AI 一连上就报错 */
 const m = mcp.match(/const TOOLS: &str = r#"([\s\S]*?)"#;/);

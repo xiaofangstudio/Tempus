@@ -73,6 +73,8 @@ export type EditorHandle = {
 type Props = {
   projectDir: string;
   onSaved: () => void;
+  /** 编辑器内容变化（未保存也算）：把草稿送进编译缓存，预览实时跟随输入 */
+  onDraftChange?: (path: string, text: string) => void;
   onDirtyChange?: (n: number) => void;
   onActiveChange?: (path: string | null) => void;
   onCursorChange?: (pos: { line: number; col: number; sel: number } | null) => void;
@@ -127,10 +129,12 @@ function parseOutline(text: string): OutlineItem[] {
   return out;
 }
 
-function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, onCursorChange, onNewFile, bus }: Props) {
+function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onActiveChange, onCursorChange, onNewFile, bus }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const diffHostRef = useRef<HTMLDivElement>(null);
   const edRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const onDraftRef = useRef(onDraftChange);
+  onDraftRef.current = onDraftChange;
   /* 光标回调放 ref：Monaco 只初始化一次，不能因为 props 换了回调就重建编辑器 */
   const onCursorRef = useRef(onCursorChange);
   onCursorRef.current = onCursorChange;
@@ -354,12 +358,15 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
         /* 等待期间可能已被并发打开，二次确认，避免重复 createModel 同 URI */
         model = modelsRef.current.get(path) ?? monaco.editor.getModel(uriOf(path)) ?? undefined;
         if (!model) {
-          model = monaco.editor.createModel(text, langOf(path), uriOf(path));
+          const created = monaco.editor.createModel(text, langOf(path), uriOf(path));
+          model = created;
           modelsRef.current.set(path, model);
           modelPathRef.current.set(model, path);
-          model.onDidChangeContent(() => {
+          created.onDidChangeContent(() => {
             if (externalRef.current) return;
             bumpDirty(path, true);
+            /* 草稿实时进编译缓存：不等 Ctrl+S，预览也跟着敲键盘走 */
+            onDraftRef.current?.(path, created.getValue());
             if (autoSaveRef.current) {
               const t = saveTimers.current.get(path);
               if (t) window.clearTimeout(t);
@@ -369,9 +376,9 @@ function EditorPaneImpl({ projectDir, onSaved, onDirtyChange, onActiveChange, on
               }, 700));
             }
           });
-          model.onWillDispose(() => {
+          created.onWillDispose(() => {
             modelsRef.current.delete(path);
-            modelPathRef.current.delete(model!);
+            modelPathRef.current.delete(created);
           });
         }
       } catch (e) {

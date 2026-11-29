@@ -4,6 +4,36 @@ Tempus 的音频不是"拖一条音轨进去"，而是一个 React 组件：**�
 
 ---
 
+## 零、AI 先学会“听”：analyze_audio
+
+纯文本模型没有耳朵，不能靠“听起来大概两秒一下”去猜 BPM。写任何音乐卡点之前，先通过 MCP 调用：
+
+```json
+{ "name": "analyze_audio", "arguments": { "path": "assets/bgm.mp3", "fps": 30 } }
+```
+
+返回的重点：
+
+| 字段 | 用途 |
+|---|---|
+| `bpm` / `confidence` | 拍速与可信度；`confidence < 0.35` 就别硬卡，改用 `onsets` 或传 `bpm_hint` |
+| `beats[]` | 每拍的 `time` / `frame` / `frameFloor` / `frameCeil` / `deltaMs` / `strength` |
+| `beatFrames[]` | 最近帧号数组，直接抄进 `<Sequence from={…}>` |
+| `onsets[]` / `onsetFrames[]` | 真实音头（鼓点、重音）——硬切/闪白/文字弹出优先用它；同样带 `frameFloor` / `frameCeil` / `deltaMs` |
+| `downbeats[]` | 每 4 拍的小节强拍，适合段落转折 |
+| `spectrum.low/mid/high` | 低频鼓、中频人声、高频镲的能量走向，用来判断 build / drop |
+
+视频最小单位是一帧：`frameFloor` 不早于声音，`frameCeil` 不晚于声音。需要“正好在鼓点上”时用 `frame`，并在代码里保持 `Sequence.from` 与音频偏移一致。
+
+```tsx
+// AI 应该这样写，而不是写 from={60} 凭感觉
+<Sequence from={beatFrames[8]} durationInFrames={beatFrames[12] - beatFrames[8]}>
+  <Chorus />
+</Sequence>
+```
+
+---
+
 ## 一、最小的一个音频文件
 
 新建文件时选「音频文件」，得到的就是这个骨架：

@@ -26,6 +26,9 @@ function useErrorBanner() {
           try { return JSON.stringify(raw); } catch { return String(raw); }
         })();
     if (!msg || /^(undefined|null)$/.test(msg)) return;
+    /* 浏览器已知噪音：ResizeObserver 在同一帧里被密集触发时报的提示，
+     * 但布局最终会收敛，不影响画面。不要用它打断用户、也别写进崩溃日志。 */
+    if (/ResizeObserver loop (completed|limit exceeded)/i.test(msg)) return;
     /* 打包后的 WebView 没有控制台：同一份异常同时写本机日志，闪退/白屏后还能查。 */
     const detail = raw instanceof Error
       ? (raw.stack || raw.message)

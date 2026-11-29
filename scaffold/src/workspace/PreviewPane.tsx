@@ -16,6 +16,8 @@ export type PreviewHandle = {
 type Props = {
   srcDoc: string;
   reloadKey: number;
+  /** AI 实况每次改动 +1：预览强制回到「适应窗口」，避免停在 1:1 只看得到画幅一角 */
+  autoFitKey?: number;
   onReady: () => void;
   frame: number;
   playing: boolean;
@@ -42,7 +44,7 @@ function timecode(frame: number, fps: number): string {
 }
 
 export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane(
-  { srcDoc, onReady, frame, playing, loop, comp, audioFiles, audioFailed, onTogglePlay, onStep, onSeek, onToggleLoop, onStill, stillBusy }, ref
+  { srcDoc, onReady, frame, playing, loop, comp, audioFiles, audioFailed, onTogglePlay, onStep, onSeek, onToggleLoop, onStill, stillBusy, autoFitKey }, ref
 ) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -50,6 +52,18 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
   /* fit = 适应窗口；actual = 100% 实际像素（1920 宽就是屏幕上 1920 个像素点）；manual = 手动缩放 */
   const [mode, setMode] = useState<'fit' | 'manual' | 'actual'>('fit');
   const [manual, setManual] = useState(1);
+
+  /* AI 每次改完都回到「适应窗口」：1:1 在窄监视器里只会露出 16:9 的一个角，
+   * 用户要的是整块画面跟着改动走，而不是趴在像素级视图里找变化。 */
+  useEffect(() => {
+    if (autoFitKey && autoFitKey > 0) setMode('fit');
+  }, [autoFitKey]);
+  /* 每次重编译（手改草稿或 AI 写入）都从 1:1 退回适应窗口：
+   * 窄监视器里 100% 只看得见 16:9 的一个角，改完等于没看见。手动滚轮缩放不打扰。 */
+  useEffect(() => {
+    if (!srcDoc) return;
+    setMode((m) => (m === 'actual' ? 'fit' : m));
+  }, [srcDoc]);
   const [focus, setFocus] = useState(false);
   const srcDocRef = useRef(srcDoc);
   srcDocRef.current = srcDoc;
@@ -110,12 +124,21 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
   useLayoutEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
-      setStageSize({ w: el.clientWidth, h: el.clientHeight });
-    });
+    /* ResizeObserver 回调里同步 setState 会再次改布局，浏览器就会报
+     * “ResizeObserver loop completed with undelivered notifications”。
+     * 统一挪到下一帧再量，既躲开这个循环，也让首帧布局稳定后再定缩放。 */
+    let raf = 0;
+    const schedule = (): void => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setStageSize({ w: el.clientWidth, h: el.clientHeight });
+      });
+    };
+    const ro = new ResizeObserver(schedule);
     ro.observe(el);
-    setStageSize({ w: el.clientWidth, h: el.clientHeight });
-    return () => ro.disconnect();
+    schedule();
+    return () => { if (raf) cancelAnimationFrame(raf); ro.disconnect(); };
   }, []);
 
   /* 专注模式下 Esc 退出 */
@@ -146,7 +169,9 @@ export const PreviewPane = forwardRef<PreviewHandle, Props>(function PreviewPane
   const pad = focus ? 48 : 28;
   const fitScale = comp && stageSize.w > 0
     ? Math.min((stageSize.w - pad) / comp.width, (stageSize.h - pad) / comp.height, 1.5)
-    : 1;
+    /* 还没量到舞台尺寸时绝不能按 1:1 画：那会在窄监视器里只露出 16:9 的一个角。
+     * 先给一个极小的占位比例，等 ResizeObserver 量到真实尺寸再正常适应。 */
+    : 0.05;
   /* 等比这条不能破：宽高用同一个 scale，画面永远不被拉扁 */
   const rawScale = mode === 'fit' ? Math.max(0.02, fitScale) : mode === 'actual' ? 1 : manual;
   const scale = rawScale;

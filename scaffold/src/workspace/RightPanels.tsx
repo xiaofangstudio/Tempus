@@ -153,9 +153,9 @@ function RightPanelsImpl({ comps, activeComp, onSelectComp, projectDir, assetVer
             <div className="set-hint" style={{ marginTop: 8 }}>
               客户端不支持 headers 时，把 URL 改成 <span className="mono">http://127.0.0.1:{mcp.port || port}/mcp?token={mcp.token || '<口令>'}</span>。
             </div>
-            <div className="section-title" style={{ marginTop: 10 }}>提供 17 个工具</div>
+            <div className="section-title" style={{ marginTop: 10 }}>提供 18 个工具</div>
             <div style={{ color: 'var(--txt2)', fontSize: 12, lineHeight: 1.9 }}>
-              project_info · list_files · read_file · write_file · create_file · get_compositions · set_frame · set_theme · render_video · export_still · sequencer_render · list_assets · import_asset · delete_file · rename_file · list_skills · read_skill
+              project_info · list_files · read_file · write_file · create_file · get_compositions · set_frame · set_theme · render_video · export_still · sequencer_render · list_assets · analyze_audio · import_asset · delete_file · rename_file · list_skills · read_skill
             </div>
           </>
         )}
