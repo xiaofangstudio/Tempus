@@ -345,6 +345,8 @@ let inited = false;
 /** 只需调用一次：注册主题 + 类型库。 */
 export function setupMonacoTypes(): void {
   defineTempusTheme();
+  /* 调试钩子只在开发构建里挂，正式包不暴露 monaco 实例。 */
+  if (import.meta.env.DEV) (window as any).__monaco = monaco;
   if (inited) return;
   inited = true;
   registerTempusCompletions();

@@ -31,6 +31,18 @@ fn ps(script: &str) -> String {
     }
 }
 
+/* cmd /c ver 只吐 ASCII（Microsoft Windows [Version 10.0.26200.7462]），
+ * 拿它的 build 号判断 10 / 11，比读带中文的系统标题稳妥。 */
+fn windows_build() -> u32 {
+    let Ok(out) = Command::new("cmd").args(["/c", "ver"]).output() else { return 0 };
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.split("10.0.")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|b| b.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
 fn probe() -> SysInfo {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
@@ -45,6 +57,11 @@ $g=(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name;\
     let cpu_raw = lines.next().unwrap_or("").trim().to_string();
     let mem: f64 = lines.next().unwrap_or("0").trim().parse().unwrap_or(0.0);
     let gpu_raw = lines.next().unwrap_or("").trim().to_string();
+
+    // 版本名自己按 build 号推，别去取带中文的系统标题：
+    // powershell 重定向输出的编码和中文标题一撞就成乱码（Windows 11 龘龘龘）。
+    let build = windows_build();
+    let os_name = if build >= 22000 { "Windows 11" } else if build >= 10240 { "Windows 10" } else { "Windows" };
 
     let cpu = if cpu_raw.is_empty() {
         std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "未知处理器".to_string())
@@ -63,11 +80,7 @@ $g=(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name;\
         cores,
         mem_gb: mem,
         gpu,
-        os: format!(
-            "Windows {} · {} 位",
-            std::env::var("OS").unwrap_or_else(|_| "10/11".into()),
-            if cfg!(target_pointer_width = "64") { "64" } else { "32" }
-        ),
+        os: format!("{os_name} · {} 位", if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
         suggest_parallel: suggest,
     }
 }

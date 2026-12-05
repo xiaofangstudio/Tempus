@@ -503,7 +503,8 @@ export function audioVolumes(): number[] {
 /* ---------- 引导与确定性 seek ---------- */
 
 export function init(opts: { compId?: string | null }): void {
-  marks = [];
+  /* 不能在这里清空 marks：mark() 写在用户模块顶层，模块求值早于 init，
+   * 一清就把时间轴上的章节全抹掉了（旧版时间轴因此永远只有一条空轨道）。 */
   const comp = (opts.compId ? comps.find((c) => c.id === opts.compId) : null) ?? comps[0];
   if (!comp) {
     document.body.innerHTML = '<div style="color:#94a3b8;font:14px system-ui;padding:24px">该工程尚未注册任何合成（registerComposition）。</div>';

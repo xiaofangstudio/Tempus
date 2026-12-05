@@ -5,6 +5,7 @@ import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
 import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
 import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import { api } from '../core/tauri';
+import type { FileEntry } from '../core/types';
 import { putProjectSource } from '../core/compile';
 import { setupMonacoTypes, TEMPUS_THEME, TEMPUS_THEME_DARK } from './dts';
 import { loadSettings, onSettings, type Settings } from '../core/settings';
@@ -43,6 +44,8 @@ export type OutlineItem = { name: string; kind: string; line: number };
 export type EditorHandle = {
   openFile: (path: string) => Promise<void>;
   closeTab: (path: string) => void;
+  /** 把工程内所有源文件预载成 Monaco 模型：相对 import 能解析，编辑器不再满屏假红线 */
+  syncProjectFiles: () => Promise<void>;
   saveAll: () => Promise<number>;
   openDiff: (spec: DiffSpec) => void;
   closeDiff: () => void;
@@ -142,6 +145,8 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
   const modelsRef = useRef<Map<string, monaco.editor.ITextModel>>(new Map());
   const modelPathRef = useRef<Map<monaco.editor.ITextModel, string>>(new Map());
   const saveTimers = useRef<Map<string, number>>(new Map());
+  /** 预载工程的 promise：打开文件前先等它跑完，TS 才不会先按「缺文件」报一轮假错 */
+  const syncPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const autoSaveRef = useRef(false);
   /** 外部写入（MCP/磁盘重读）时压住「变脏 + 自动保存」回调，避免自己的改动被当成用户输入 */
   const externalRef = useRef(false);
@@ -314,6 +319,77 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
   const saveAllRef = useRef(saveAll);
   saveAllRef.current = saveAll;
 
+  /* 模型统一挂载点：正常打开与工程预载都走这里，草稿上屏/自动保存/释放只挂一次 */
+  const attachModel = useCallback((path: string, model: monaco.editor.ITextModel): void => {
+    if (modelsRef.current.get(path) === model) return;
+    modelsRef.current.set(path, model);
+    modelPathRef.current.set(model, path);
+    model.onDidChangeContent(() => {
+      if (externalRef.current) return;
+      bumpDirty(path, true);
+      /* 草稿实时进编译缓存：不等 Ctrl+S，预览也跟着敲键盘走 */
+      onDraftRef.current?.(path, model.getValue());
+      if (autoSaveRef.current) {
+        const t = saveTimers.current.get(path);
+        if (t) window.clearTimeout(t);
+        saveTimers.current.set(path, window.setTimeout(() => {
+          saveTimers.current.delete(path);
+          void saveOne(path).then((ok) => { if (ok) onSavedRef.current(); });
+        }, 700));
+      }
+    });
+    model.onWillDispose(() => {
+      if (modelsRef.current.get(path) === model) modelsRef.current.delete(path);
+      modelPathRef.current.delete(model);
+    });
+  }, [bumpDirty, saveOne]);
+
+  /* 预载工程源码：Monaco 的 TS 服务只认已存在的 model。
+   * 不预载时 `import { theme } from './theme'` 会整片报「找不到模块」——
+   * 工程明明能编译、预览也在跑，编辑器却满屏红线，看着就像软件坏了。 */
+  const syncProjectFiles = useCallback(async (): Promise<void> => {
+    const exts = /\.(tsx?|jsx?|json|css)$/i;
+    const base = projectDir.replace(/[\\/]+$/, '');
+    const fresh: monaco.editor.ITextModel[] = [];
+    const walk = async (rel: string, depth: number): Promise<void> => {
+      if (depth > 5) return;
+      let list: FileEntry[] = [];
+      try { list = await api.fsList(rel ? `${base}/${rel}` : base); } catch { return; }
+      for (const e of list) {
+        if (e.name === 'node_modules' || e.name === 'dist' || e.name.startsWith('.')) continue;
+        const nextRel = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDir) { await walk(nextRel, depth + 1); continue; }
+        if (!exts.test(e.name)) continue;
+        const full = `${base}/${nextRel}`;
+        if (modelsRef.current.has(full)) continue;
+        try {
+          const text = await api.fsRead(full);
+          const model = monaco.editor.getModel(uriOf(full)) ?? monaco.editor.createModel(text, langOf(full), uriOf(full));
+          attachModel(full, model);
+          fresh.push(model);
+        } catch { /* 单个读失败不影响其它文件 */ }
+      }
+    };
+    await walk('', 0);
+    /* 边读边建时，先建好的文件会先算一遍诊断，那时它的 import 目标还不存在，
+     * 于是留下「找不到模块」的假红线且不会自己消失。文件齐了统一重放一次内容，
+     * 让 TS 重新校验（externalRef 压住脏标记与草稿编译，不算用户输入）。 */
+    if (fresh.length > 0) {
+      externalRef.current = true;
+      try {
+        for (const m of fresh) {
+          const p = modelPathRef.current.get(m);
+          if (p && dirtyRef.current.has(p)) continue;
+          m.setValue(m.getValue());
+        }
+      } finally {
+        externalRef.current = false;
+      }
+    }
+  }, [attachModel, projectDir, uriOf]);
+
+  useEffect(() => { syncPromiseRef.current = syncProjectFiles(); }, [syncProjectFiles]);
+
   /* 标签与保存类快捷键（捕获阶段，编辑器内外都生效）：
    * Ctrl+S 保存全部 / Ctrl+W 关闭当前标签 / Ctrl+Tab 切下一个标签 */
   const kbRef = useRef({
@@ -351,6 +427,8 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
 
   const openFile = useCallback(async (path: string): Promise<void> => {
     if (diffSpec) setDiffSpec(null);
+    /* 等预载完成：否则首个打开的文件会在其它源文件还不存在时拿到一轮「找不到模块」 */
+    await syncPromiseRef.current.catch(() => {});
     let model = modelsRef.current.get(path);
     if (!model) {
       try {
@@ -360,27 +438,8 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
         if (!model) {
           const created = monaco.editor.createModel(text, langOf(path), uriOf(path));
           model = created;
-          modelsRef.current.set(path, model);
-          modelPathRef.current.set(model, path);
-          created.onDidChangeContent(() => {
-            if (externalRef.current) return;
-            bumpDirty(path, true);
-            /* 草稿实时进编译缓存：不等 Ctrl+S，预览也跟着敲键盘走 */
-            onDraftRef.current?.(path, created.getValue());
-            if (autoSaveRef.current) {
-              const t = saveTimers.current.get(path);
-              if (t) window.clearTimeout(t);
-              saveTimers.current.set(path, window.setTimeout(() => {
-                saveTimers.current.delete(path);
-                void saveOne(path).then((ok) => { if (ok) onSavedRef.current(); });
-              }, 700));
-            }
-          });
-          created.onWillDispose(() => {
-            modelsRef.current.delete(path);
-            modelPathRef.current.delete(created);
-          });
         }
+        attachModel(path, model);
       } catch (e) {
         setStatus('打开失败：' + String(e));
         return;
@@ -390,7 +449,7 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
     setActiveTab(path);
     edRef.current?.setModel(model);
     edRef.current?.focus();
-  }, [bumpDirty, diffSpec, uriOf, saveOne]);
+  }, [attachModel, diffSpec, uriOf]);
 
   const openDiff = useCallback((spec: DiffSpec): void => {
     const original = monaco.editor.createModel(spec.base, spec.lang);
@@ -553,6 +612,7 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
     bus.current.editor = {
       openFile,
       closeTab,
+      syncProjectFiles,
       saveAll,
       openDiff,
       closeDiff,
@@ -567,7 +627,7 @@ function EditorPaneImpl({ projectDir, onSaved, onDraftChange, onDirtyChange, onA
       getActiveFile, getActiveText, getOutline
     };
     return () => { delete bus.current.editor; };
-  }, [bus, openFile, closeTab, saveAll, openDiff, closeDiff, reloadFile, showAiChange,
+  }, [bus, openFile, closeTab, syncProjectFiles, saveAll, openDiff, closeDiff, reloadFile, showAiChange,
       undo, redo, format, find, replace, gotoLine, getActiveFile, getActiveText, getOutline, insertSnippet]);
 
   const hasDirty = dirty.size > 0;

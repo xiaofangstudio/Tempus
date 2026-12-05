@@ -62,9 +62,11 @@ export function saveSettings(patch: Partial<Settings>): Settings {
   const next: Settings = { ...loadSettings(), ...patch };
   cache = next;
   try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { /* 忽略配额错误 */ }
-  try { window.dispatchEvent(new CustomEvent<Settings>('tempus-settings', { detail: next })); } catch { /* 忽略 */ }
+  /* 先落到 DOM 再广播：canvas 类组件（时间轴）在回调里读 data-theme 重画，
+   * 顺序反了就会用旧主题画一遍，切暗色后轨道还是白的。 */
   applyDensity(next.density);
   applyTheme(next.theme);
+  try { window.dispatchEvent(new CustomEvent<Settings>('tempus-settings', { detail: next })); } catch { /* 忽略 */ }
   return next;
 }
 

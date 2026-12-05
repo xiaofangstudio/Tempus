@@ -520,6 +520,8 @@ export function Workspace({ projectDir, onExit }: Props) {
       // AI 从 MCP 改了文件：内存源码缓存里的旧版本必须失效，否则预览会读旧码
       dropProjectSource(projectDir, full);
       bus.current.refreshTree?.();
+      /* AI 可能新建了文件：补进 Monaco 模型表，刚写的 import 才不会报红 */
+      void bus.current.editor?.syncProjectFiles?.();
       setPreviewFitKey((k) => k + 1);
       if (loadSettings().aiFollow && typeof p !== 'string' && typeof p.new === 'string') {
         void api.appFocus().catch(() => { /* 窗口已最小化/无焦点权限时不影响编辑 */ });
@@ -785,13 +787,15 @@ export function Workspace({ projectDir, onExit }: Props) {
       if (e.ctrlKey && !e.shiftKey && e.code === 'KeyN') { e.preventDefault(); void newFile(); return; }
       /* 明暗切换：Ctrl+Shift+L（VSCode 里 L 常被占用，这里作为专用入口） */
       if (e.ctrlKey && e.shiftKey && e.code === 'KeyL') { e.preventDefault(); toggleTheme(); return; }
+      /* 终端开关放在输入框判断之前：光标在 Monaco 里时也按得开，
+       * 否则欢迎页写的「Ctrl+` 终端」在真正写代码时永远没反应。 */
+      if (e.ctrlKey && e.code === 'Backquote') { e.preventDefault(); setTermOpen((v) => !v); return; }
 
       if (isField) {
         if (e.ctrlKey && e.code === 'KeyE') { e.preventDefault(); setExportOpen(true); }
         return;
       }
-      if (e.ctrlKey && e.code === 'Backquote') { e.preventDefault(); setTermOpen((v) => !v); }
-      else if (e.ctrlKey && e.code === 'KeyR') { e.preventDefault(); requestCompile(); }
+      if (e.ctrlKey && e.code === 'KeyR') { e.preventDefault(); requestCompile(); }
       else if (e.code === 'Space') { e.preventDefault(); setPlaying((p) => !p); }
       else if (e.code === 'ArrowLeft') { e.preventDefault(); seek(frameRef.current - 1); }
       else if (e.code === 'ArrowRight') { e.preventDefault(); seek(frameRef.current + 1); }
@@ -804,6 +808,8 @@ export function Workspace({ projectDir, onExit }: Props) {
   const cur = comps.find((c) => c.id === activeComp) ?? comps[0] ?? null;
   const projName = meta?.name ?? projectDir.split(/[\\/]/).pop() ?? '工程';
   const fileName = activeFile ? activeFile.split(/[\\/]/).pop() : '';
+  /* 当前帧落在哪一段 mark 里：状态栏直接报「第几幕」，不用回编辑器数行号 */
+  const curMark = [...marks].sort((a, b) => a.t - b.t).filter((m) => m.t <= frame).pop() ?? null;
 
   /* 导出用的注入文档：不塞预览用的 blob 表，由后端在写 page.html 时
    * 统一注入 file:/// 素材表（无头 Edge 里 blob 不存在）。 */
@@ -1058,7 +1064,7 @@ export function Workspace({ projectDir, onExit }: Props) {
             <div className="rail-spacer" />
             <button
               className={`rail-btn ${sideTab === 'settings' ? 'active' : ''}`}
-              title="设置（Ctrl+,）" onClick={() => setSideTab('settings')}
+              title="设置（Ctrl+,）" onClick={() => setSideTab((t) => (t === 'settings' ? 'files' : 'settings'))}
             >
               <IconSettings size={17} />
             </button>
@@ -1226,6 +1232,11 @@ export function Workspace({ projectDir, onExit }: Props) {
           <span className="sb-item mono sb-cursor">
             行 {cursor.line}，列 {cursor.col}
             {cursor.sel > 0 ? `（已选 ${cursor.sel}）` : ''}
+          </span>
+        )}
+        {curMark && (
+          <span className="sb-item sb-chapter" title={`当前章节：第 ${curMark.t} 帧起 · ${curMark.label}`}>
+            {curMark.label}
           </span>
         )}
         {activeFile && <span className="sb-item mono">{activeFile.split('.').pop()?.toUpperCase() ?? 'TXT'}</span>}
