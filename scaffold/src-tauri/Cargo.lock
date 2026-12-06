@@ -566,6 +566,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "copper"
+version = "1.0.0"
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3917,9 +3921,10 @@ dependencies = [
 
 [[package]]
 name = "tempus"
-version = "1.7.1"
+version = "1.9.4"
 dependencies = [
  "base64 0.22.1",
+ "copper",
  "portable-pty",
  "rfd",
  "serde",

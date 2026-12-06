@@ -8,3 +8,4 @@ pub mod git;
 pub mod sysinfo;
 pub mod security;
 pub mod logs;
+pub mod copper;

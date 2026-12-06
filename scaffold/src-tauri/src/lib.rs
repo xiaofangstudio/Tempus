@@ -158,6 +158,7 @@ pub fn run() {
             commands::terminal::pty_close,
             commands::git::git_available,
             commands::git::git_run,
+            commands::copper::copper_build,
         ])
         .run(tauri::generate_context!())
         .expect("Tempus 启动失败");

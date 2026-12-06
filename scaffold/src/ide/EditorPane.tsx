@@ -8,6 +8,7 @@ import { api } from '../core/tauri';
 import type { FileEntry } from '../core/types';
 import { putProjectSource } from '../core/compile';
 import { setupMonacoTypes, TEMPUS_THEME, TEMPUS_THEME_DARK } from './dts';
+import { registerCopperLanguage } from './copper';
 import { loadSettings, onSettings, type Settings } from '../core/settings';
 import {
   IconClose, IconUndo, IconRedo, IconFormat, IconSave, IconPlus
@@ -31,6 +32,7 @@ import {
 };
 
 setupMonacoTypes();
+registerCopperLanguage();
 
 export type DiffSpec = {
   title: string; base: string; current: string; lang: string;
@@ -94,6 +96,7 @@ function langOf(path: string): string {
   if (p.endsWith('.json')) return 'json';
   if (p.endsWith('.html')) return 'html';
   if (p.endsWith('.md')) return 'markdown';
+  if (p.endsWith('.co') || p.endsWith('.cw')) return 'copper';
   return 'plaintext';
 }
 

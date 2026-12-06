@@ -21,6 +21,8 @@ import { RenderBar } from '../ui/RenderBar';
 import { PreviewPane, type PreviewHandle } from './PreviewPane';
 import { Timeline } from './Timeline';
 import { ExportDialog } from './ExportDialog';
+import { TutorialPanel } from '../ui/Tutorial';
+import { copperSnippet, type Lang } from '../core/templates';
 import { RightPanels } from './RightPanels';
 import {
   Logo, IconBranch, IconExport, IconFile, IconRefresh, IconTerminal, IconPlus,
@@ -144,6 +146,9 @@ export function Workspace({ projectDir, onExit }: Props) {
   const [cursor, setCursor] = useState<{ line: number; col: number; sel: number } | null>(null);
   const [toast, setToast] = useState('');
   const [audioFiles, setAudioFiles] = useState<ScopeFile[]>([]);
+  /* 工程配乐兜底：assets 里叫 bgm / music 的文件，代码不写 Audio 也让播放头带着它走。
+   * 用 ref 而不是 state：它只影响注入文档，不该触发重渲染或重编译依赖抖动。 */
+  const autoMusicRef = useRef<{ src: string; volume: number } | null>(null);
   /* 素材表每次重扫 +1，右侧素材面板据此刷新 */
   const [assetVersion, setAssetVersion] = useState(0);
   /* 预览 iframe 上报的音频加载失败（静默无声是最难查的故障，必须显式化） */
@@ -283,9 +288,13 @@ export function Workspace({ projectDir, onExit }: Props) {
       const root = projectDir.replace(/[\\/]+$/, '');
       const auds = Object.keys(table).filter((k) => AUDIO_EXT.test(k));
       setAudioFiles(auds.map((rel) => ({ rel, abs: root + '/' + rel })));
+      /* 约定：assets/bgm.* 或 assets/music.* 当整片配乐。别的名字不猜（音效不该自动铺满）。 */
+      const bgm = auds.find((k) => /(^|\/)(bgm|music|soundtrack)/i.test(k));
+      autoMusicRef.current = bgm ? { src: bgm, volume: 0.85 } : null;
       if (changed && lastBuildRef.current && vendorRef.current) {
         const b = lastBuildRef.current;
-        setSrcDoc(buildDocumentCached(vendorRef.current, b.userJs, b.userCss, activeRef.current, table));
+        const d2 = buildDocumentCached(vendorRef.current, b.userJs, b.userCss, activeRef.current, table, autoMusicRef.current);
+        setSrcDoc(d2);
         setAudioFailed([]);
       }
       setAssetVersion((v) => v + 1);
@@ -378,7 +387,7 @@ export function Workspace({ projectDir, onExit }: Props) {
         return;
       }
       lastBuildRef.current = { userJs: res.userJs, userCss: res.userCss ?? '' };
-      const doc = buildDocumentCached(vendor, res.userJs, res.userCss ?? '', activeRef.current, mediaRef.current);
+      const doc = buildDocumentCached(vendor, res.userJs, res.userCss ?? '', activeRef.current, mediaRef.current, autoMusicRef.current);
       setSrcDoc(doc);
       setAudioFailed([]);
       setCompileMsg({ kind: 'ok', text: '编译通过' });
@@ -429,7 +438,7 @@ export function Workspace({ projectDir, onExit }: Props) {
       if (vendorRef.current && lastBuildRef.current) {
         const docs: Record<string, string> = {};
         for (const c of list) {
-          docs[c.id] = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, c.id, mediaRef.current);
+          docs[c.id] = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, c.id, mediaRef.current, autoMusicRef.current);
         }
         api.setCompositions(list, mk, docs, projectDir).catch(() => {});
       }
@@ -501,9 +510,14 @@ export function Workspace({ projectDir, onExit }: Props) {
     });
   }, []);
 
-  /* 渲染进度事件 */
-  const [renderProg, setRenderProg] = useState<RenderProgress | null>(null);
+  /* 验收/调试：让外部脚本走工作台自己的 seek，而不是只动预览 iframe，避免两边帧号打架 */
   useEffect(() => {
+    (window as any).__appSeek = (f: number) => seek(f);
+    return () => { delete (window as any).__appSeek; };
+  }, [seek]);
+
+  /* 渲染进度事件 */
+  const [renderProg, setRenderProg] = useState<RenderProgress | null>(null);  useEffect(() => {
     const un = listen<RenderProgress>('render-progress', (p) => setRenderProg(p));
     return () => { un.then((f) => f()).catch(() => {}); };
   }, []);
@@ -598,7 +612,7 @@ export function Workspace({ projectDir, onExit }: Props) {
   /* 切换合成需要重建注入文档（compId 变了） */
   useEffect(() => {
     if (!meta || !vendorRef.current || !lastBuildRef.current) return;
-    const doc = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, activeComp, mediaRef.current);
+    const doc = buildDocumentCached(vendorRef.current, lastBuildRef.current.userJs, lastBuildRef.current.userCss, activeComp, mediaRef.current, autoMusicRef.current);
     setSrcDoc(doc);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeComp]);
@@ -608,21 +622,28 @@ export function Workspace({ projectDir, onExit }: Props) {
   /* 新建文件：先选类型（画面 / 音频），两类文件写法不同 */
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [seqOpen, setSeqOpen] = useState(false);
+  /* 教程面板：默认打开当前工程语言的那一份 */
+  const [tutLang, setTutLang] = useState<Lang | null>(null);
+  const projLang: Lang = /\.co$/i.test(meta?.entry ?? '') ? 'copper' : 'tsx';
   /* 首次进入工程时先定画幅（写进 project.json 的 frame 字段后不再弹） */
   const [framePick, setFramePick] = useState(false);
 
   const createFile = useCallback(async (kind: 'visual' | 'audio', name: string): Promise<string> => {
     setNewFileOpen(false);
     const rel = name.replace(/\\/g, '/').replace(/^\/+/, '');
-    const withExt = /\.[a-z0-9]+$/i.test(rel) ? rel : rel + '.tsx';
+    const isCopper = /\.co$/i.test(meta?.entry ?? '');
+    /* Copper 工程里新建的是 .co 片段；TSX 工程照旧生成 .tsx */
+    const withExt = /\.[a-z0-9]+$/i.test(rel) ? rel : rel + (isCopper ? '.co' : '.tsx');
     const full = projectDir.replace(/[\\/]+$/, '') + '/' + withExt;
     const w = meta?.width ?? 1920;
     const h = meta?.height ?? 1080;
     const fps = meta?.fps ?? 30;
 
-    const src = kind === 'visual'
-      ? buildVisualFile({ width: w, height: h, fps, id: compIdFromPath(withExt) })
-      : buildAudioFile();
+    const src = isCopper
+      ? copperSnippet(withExt.split('/').pop() ?? withExt)
+      : kind === 'visual'
+        ? buildVisualFile({ width: w, height: h, fps, id: compIdFromPath(withExt) })
+        : buildAudioFile();
 
     try {
       await api.fsWrite(full, src);
@@ -790,6 +811,9 @@ export function Workspace({ projectDir, onExit }: Props) {
       /* 终端开关放在输入框判断之前：光标在 Monaco 里时也按得开，
        * 否则欢迎页写的「Ctrl+` 终端」在真正写代码时永远没反应。 */
       if (e.ctrlKey && e.code === 'Backquote') { e.preventDefault(); setTermOpen((v) => !v); return; }
+      /* F1：教程（按当前工程语言打开）。Monaco 把 F1 绑成了命令面板，
+       * 这里只做兜底——真正抢在编辑器前面的是下面那个捕获阶段监听。 */
+      if (e.code === 'F1') { e.preventDefault(); setTutLang(projLang); return; }
 
       if (isField) {
         if (e.ctrlKey && e.code === 'KeyE') { e.preventDefault(); setExportOpen(true); }
@@ -801,9 +825,21 @@ export function Workspace({ projectDir, onExit }: Props) {
       else if (e.code === 'ArrowRight') { e.preventDefault(); seek(frameRef.current + 1); }
       else if (e.ctrlKey && e.code === 'KeyE') { e.preventDefault(); setExportOpen(true); }
     };
+    /* F1 单独在捕获阶段拦：Monaco 会把它变成命令面板，冒泡阶段已经晚了。
+     * 其余快捷键仍走普通监听，免得把编辑器的空格、方向键一起抢掉。 */
+    const onF1 = (e: KeyboardEvent): void => {
+      if (e.code !== 'F1') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setTutLang(projLang);
+    };
+    window.addEventListener('keydown', onF1, true);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [seek, requestCompile, newFile, toggleTheme]);
+    return () => {
+      window.removeEventListener('keydown', onF1, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [seek, requestCompile, newFile, toggleTheme, projLang]);
 
   const cur = comps.find((c) => c.id === activeComp) ?? comps[0] ?? null;
   const projName = meta?.name ?? projectDir.split(/[\\/]/).pop() ?? '工程';
@@ -818,7 +854,7 @@ export function Workspace({ projectDir, onExit }: Props) {
     if (!vendor) throw new Error('编译引擎尚未就绪');
     const res = await compileProject(projectDir, meta?.entry ?? 'src/index.tsx');
     if (!res.ok || !res.userJs) throw new Error(res.error ?? '编译失败');
-    return buildDocumentCached(vendor, res.userJs, res.userCss ?? '', compId);
+    return buildDocumentCached(vendor, res.userJs, res.userCss ?? '', compId, undefined, autoMusicRef.current);
   }, [projectDir, meta]);
 
   /* 当前帧 PNG：封面、缩略图、单帧检查都用得上 */
@@ -937,6 +973,12 @@ export function Workspace({ projectDir, onExit }: Props) {
     },
     {
       id: 'help', label: '帮助', items: [
+        {
+          id: 'tut', label: `教程：${projLang === 'copper' ? 'Copper' : 'TSX / React'}（当前工程语言）`, hint: 'F1', run: () => setTutLang(projLang)
+        },
+        { id: 'tut-tsx', label: '教程：TSX / React', run: () => setTutLang('tsx') },
+        { id: 'tut-co', label: '教程：Copper', run: () => setTutLang('copper') },
+        { id: 'h-s0', sep: true },
         {
           id: 'keys', label: '快捷键一览', run: () => void askAlert({
             title: '快捷键一览',
@@ -1099,7 +1141,7 @@ export function Workspace({ projectDir, onExit }: Props) {
                     const b = lastBuildRef.current;
                     if (!cur || !vendorRef.current || !b) return null;
                     return {
-                      html: buildDocumentCached(vendorRef.current, b.userJs, b.userCss, cur.id, mediaRef.current),
+                      html: buildDocumentCached(vendorRef.current, b.userJs, b.userCss, cur.id, mediaRef.current, autoMusicRef.current),
                       comp: cur
                     };
                   }}
@@ -1286,6 +1328,8 @@ export function Workspace({ projectDir, onExit }: Props) {
           buildHtml={buildExportHtml}
         />
       )}
+
+      {tutLang && <TutorialPanel lang={tutLang} onClose={() => setTutLang(null)} />}
 
       {exportOpen && cur && (
         <ExportDialog

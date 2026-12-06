@@ -9,16 +9,40 @@
  *     空白工程直接生成具体数值），所以竖屏也不会溢出。 */
 
 import { frameIdOf } from './frame';
+import copperLib from './copper/tempus.co?raw';
+import copperBlank from './copper/blank.co?raw';
+import copperStandard from './copper/standard.co?raw';
 
 export type FrameSpec = { width: number; height: number; fps: number };
+
+/** 工程语言：TSX（React 组件）或 Copper（脚本生成场景 JSON） */
+export type Lang = 'tsx' | 'copper';
 
 export type Template = {
   id: string;
   name: string;
   desc: string;
+  /** 这套模板用哪种语言写 */
+  lang: Lang;
   /** 按画幅生成整组工程文件 */
   build: (f: FrameSpec) => Record<string, string>;
 };
+
+export const LANGS: { id: Lang; name: string; short: string; desc: string }[] = [
+  {
+    id: 'tsx',
+    name: 'TypeScript / React',
+    short: 'TSX',
+    desc: '组件 + 逐帧函数，能力最全：任意 JS、three.js、npm 包。适合复杂交互与 3D。'
+  },
+  {
+    id: 'copper',
+    name: 'Copper',
+    short: 'Copper',
+    desc: '小方工作室的自研语言。括号调用、缩进成块，循环和计算在编译期跑完，只交一份场景 JSON。好写、好读。'
+  }
+];
+
 
 /* 内联 style 中的字体片段（对象成员形式，嵌进模板代码的 style 对象） */
 const FONT = `fontFamily: '"Microsoft YaHei", "PingFang SC", system-ui, sans-serif'`;
@@ -387,6 +411,25 @@ registerComposition({
   };
 }
 
+/* ---------- Copper 模板：同一份 .co 源文件，按画幅替换占位符 ---------- */
+
+function fillCopper(src: string, f: FrameSpec): string {
+  const s = Number(kOf(f).toFixed(4));
+  return src
+    .replace(/__W__/g, String(f.width))
+    .replace(/__H__/g, String(f.height))
+    .replace(/__FPS__/g, String(f.fps))
+    .replace(/__S__/g, String(s));
+}
+
+function copperFiles(f: FrameSpec, main: string, name: string): Record<string, string> {
+  return {
+    'project.json': metaJson(name, 'main.co', f),
+    'lib/tempus.co': copperLib,
+    'main.co': fillCopper(main, f)
+  };
+}
+
 /* ---------- 汇总：与 Remotion create-video 三件套对齐 ---------- */
 
 export const TEMPLATES: Template[] = [
@@ -394,21 +437,55 @@ export const TEMPLATES: Template[] = [
     id: 'blank',
     name: '空白工程',
     desc: '最小骨架：一个合成、一个组件、干净注释。对标 Remotion Blank。',
+    lang: 'tsx',
     build: buildBlank
   },
   {
     id: 'standard',
     name: '标准工程',
     desc: '三幕正片 starter：场景拆文件、文案与颜色数据分离。对标 Remotion Video Starter。',
+    lang: 'tsx',
     build: buildStandard
   },
   {
     id: 'three',
     name: '3D 工程',
     desc: 'three.js 星空 starter：粒子星野 + 线框体 + 运镜，确定性 3D。对标 Remotion Three。',
+    lang: 'tsx',
     build: buildThree
+  },
+  {
+    id: 'copper-blank',
+    name: '空白工程',
+    desc: '二十行出一个标题页：一个场景、两层文字。Copper 版最小骨架。',
+    lang: 'copper',
+    build: (f) => copperFiles(f, copperBlank, 'Copper 空白工程')
+  },
+  {
+    id: 'copper-standard',
+    name: '标准工程',
+    desc: '三幕正片 starter：开场、逐条特性、收尾，带章节标记。Copper 版。',
+    lang: 'copper',
+    build: (f) => copperFiles(f, copperStandard, 'Copper 标准工程')
   }
 ];
+
+/** 按语言取模板 */
+export const templatesOf = (lang: Lang): Template[] => TEMPLATES.filter((t) => t.lang === lang);
+
+/** Copper 工程里「新建文件」生成的片段骨架：不注册场景，写进 main.co 里 import 即可。 */
+export function copperSnippet(fileName: string): string {
+  return `/** ${fileName} · Copper 片段
+ *
+ * 在 main.co 里加一行 import "这个文件的相对路径"，里面的内容就会并进来。
+ * 这里的函数、变量和 main.co 共用同一个作用域——直接往下写就行，
+ * 排版游标是接着上一页走的。 */
+
+chapter("${fileName}")
+title("新的一段")
+subtitle("写在这里，并进正片")
+`;
+}
 
 /** 默认画幅（新建对话框的初始选择） */
 export const DEFAULT_FRAME: FrameSpec = { width: 1920, height: 1080, fps: 30 };

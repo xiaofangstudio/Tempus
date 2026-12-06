@@ -1,5 +1,8 @@
 node_modules
 dist
 src-tauri/target
+# 内置的 Copper 内核是源码依赖，它自己也会编出一份 target
+src-tauri/copper/target
 src-tauri/gen
 *.local
+*.bak-*

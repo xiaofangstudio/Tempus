@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, listen } from '../core/tauri';
-import { TEMPLATES, DEFAULT_FRAME, type Template, type FrameSpec } from '../core/templates';
+import { TEMPLATES, DEFAULT_FRAME, LANGS, templatesOf, type Template, type FrameSpec, type Lang } from '../core/templates';
 import { frameById, frameIdOf } from '../core/frame';
 import { FrameGrid } from './FramePicker';
 import { loadSettings, saveSettings, onSettings, type Theme } from '../core/settings';
@@ -11,6 +11,22 @@ import type { RecentItem } from '../core/types';
 /* 欢迎页：左栏主操作 + 最近工程，右侧品牌横幅 + 模板卡片（PyCharm 式双栏）。 */
 
 function TplThumb({ tpl }: { tpl: Template }) {
+  /* Copper 模板：像一页脚本——深底 + 一行行缩进的代码条 */
+  if (tpl.lang === 'copper') return (
+    <svg width="100%" height="100%" viewBox="0 0 220 118" preserveAspectRatio="xMidYMid slice">
+      <rect width="220" height="118" fill="#0d1520" />
+      <rect x="18" y="14" width="184" height="90" rx="8" fill="#101a26" stroke="#1e2c3e" />
+      <circle cx="30" cy="25" r="3" fill="#ff6b6b" opacity="0.7" />
+      <circle cx="40" cy="25" r="3" fill="#ffd166" opacity="0.7" />
+      <circle cx="50" cy="25" r="3" fill="#4ade80" opacity="0.7" />
+      <rect x="28" y="38" width="26" height="6" rx="3" fill="#00d0f8" />
+      <rect x="60" y="38" width="86" height="6" rx="3" fill="#3a4b60" />
+      <rect x="38" y="52" width="34" height="6" rx="3" fill="#7c8ea6" />
+      <rect x="78" y="52" width="60" height="6" rx="3" fill="#00d0f8" opacity="0.75" />
+      <rect x="38" y="66" width="112" height="6" rx="3" fill="#2f4055" />
+      <rect x="48" y="80" width="72" height="6" rx="3" fill="#2f4055" />
+      <rect x="48" y="92" width="44" height="6" rx="3" fill="#00d0f8" opacity="0.5" />
+    </svg>);
   if (tpl.id === 'standard') return (
     <svg width="100%" height="100%" viewBox="0 0 220 118" preserveAspectRatio="xMidYMid slice">
       <rect width="220" height="118" fill="#eef4ff" />
@@ -59,6 +75,7 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
   onClose: () => void;
   onOpenProject: (dir: string) => void;
 }) {
+  const [lang, setLang] = useState<Lang>(preset.lang);
   const [tplId, setTplId] = useState(preset.id);
   const [name, setName] = useState(preset.name);
   const [loc, setLoc] = useState('');
@@ -79,7 +96,17 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
     if (Number.isFinite(fps) && fps >= 1 && fps <= 120) setFrame((s) => ({ ...s, fps }));
   }, []);
 
-  const tpl = TEMPLATES.find((t) => t.id === tplId) ?? TEMPLATES[0];
+  /* 换语言就换整套模板；同名模板（空白/标准）自动落到该语言的第一张 */
+  const list = templatesOf(lang);
+  const tpl = list.find((t) => t.id === tplId) ?? list[0];
+
+  const pickLang = (next: Lang): void => {
+    if (next === lang) return;
+    setLang(next);
+    const l = templatesOf(next);
+    setTplId(l[0].id);
+    setName((n) => (n === tpl.name ? l[0].name : n));
+  };
 
   const browse = async (): Promise<void> => {
     const dir = await api.pickFolder('选择工程存放文件夹');
@@ -118,11 +145,27 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
     <div className="modal-mask" onClick={onClose}>
       <div className="modal npd" onClick={(e) => e.stopPropagation()}>
         <h3>新建工程</h3>
+        <div className="npd-lang">
+          <div className="npd-lang-head">
+            <span>用哪种语言写</span>
+            <span className="muted" style={{ fontSize: 11.5 }}>建好之后也能换语言，重开一个工程即可</span>
+          </div>
+          <div className="npd-lang-row">
+            {LANGS.map((l) => (
+              <button key={l.id} type="button" className={`npd-lang-btn ${l.id === lang ? 'active' : ''}`} onClick={() => pickLang(l.id)}>
+                <span className="npd-lang-name">{l.name}</span>
+                <span className="npd-lang-desc">{l.desc}</span>
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="npd-tpls">
-          {TEMPLATES.map((t) => (
+          {list.map((t) => (
             <div key={t.id} className={`npd-tpl ${t.id === tplId ? 'active' : ''}`} onClick={() => setTplId(t.id)}>
               <div className="npd-thumb"><TplThumb tpl={t} /></div>
-              <div className="npd-tplname">{t.name}</div>
+              <div className="npd-tplname">{t.name}
+                <span className={`tpl-lang ${t.lang}`}>{t.lang === 'copper' ? 'Copper' : 'TSX'}</span>
+              </div>
               <div className="npd-tpldesc">{t.desc}</div>
             </div>
           ))}
@@ -265,9 +308,10 @@ export function Welcome({ onOpenProject }: { onOpenProject: (dir: string) => voi
           <div className="wl-hero">
             <div className="wl-hero-logo"><Logo size={128} /></div>
             <h1>代码即动画</h1>
-            <p>左边写组件，右边出成片。改一行代码，画面立刻变 —— 时间轴、监视器、渲染管线一应俱全。</p>
+            <p>左边写代码，右边出成片。两种语言随你选：TSX 组件走全功能，Copper 脚本用语言本来的写法，专心讲内容。</p>
             <div className="wl-hero-tags">
-              <span className="wl-hero-tag">Remotion 同源思路</span>
+              <span className="wl-hero-tag">TSX / React</span>
+              <span className="wl-hero-tag">Copper 脚本</span>
               <span className="wl-hero-tag">确定性逐帧渲染</span>
               <span className="wl-hero-tag">MCP 接入外部 AI</span>
             </div>
@@ -278,7 +322,9 @@ export function Welcome({ onOpenProject }: { onOpenProject: (dir: string) => voi
             {TEMPLATES.map((t, i) => (
               <div key={t.id} className="tpl-card" style={{ animationDelay: `${0.1 + i * 0.07}s` }} onClick={() => setNewTpl(t)}>
                 <div className="tpl-thumb"><TplThumb tpl={t} /></div>
-                <div className="tpl-name">{t.name}</div>
+                <div className="tpl-name">{t.name}
+                  <span className={`tpl-lang ${t.lang}`}>{t.lang === 'copper' ? 'Copper' : 'TSX'}</span>
+                </div>
                 <div className="tpl-desc">{t.desc}</div>
               </div>
             ))}

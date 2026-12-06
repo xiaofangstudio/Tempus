@@ -1,6 +1,6 @@
 [package]
 name = "tempus"
-version = "1.7.1"
+version = "1.9.4"
 description = "编码动效工作室：人写代码，实时渲染成片"
 authors = ["小方工作室"]
 license = "MIT"
@@ -24,6 +24,8 @@ tungstenite = "0.21"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 portable-pty = "0.8"
+# Copper 语言内核（内置，改了本源即改了语言）
+copper = { path = "copper" }
 
 [profile.release]
 opt-level = 2

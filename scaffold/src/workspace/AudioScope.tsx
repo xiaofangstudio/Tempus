@@ -297,7 +297,7 @@ export function AudioScope({ files, fps, durationFrames, frame, onSeek, failed }
   const okCount = tracks.filter((t) => t.data?.ok).length;
   const firstOk = tracks.find((t) => t.data?.ok)?.data;
   const primaryInfo = firstOk
-    ? `${(firstOk.sampleRate / 1000).toFixed(1)}kHz · ${firstOk.channels === 1 ? '单声道' : firstOk.channels === 2 ? '立体声' : `${firstOk.channels} 声道`} · ${firstOk.durationSec.toFixed(2)}s`
+    ? `${(firstOk.sampleRate / 1000).toFixed(0)}kHz · ${firstOk.channels === 1 ? '单声道' : firstOk.channels === 2 ? '立体声' : `${firstOk.channels} 声道`} · ${firstOk.durationSec.toFixed(2)}s`
     : '';
   const failedSet = new Set((failed ?? []).map((s) => s.replace(/\\/g, '/').toLowerCase()));
   const failCount = files.filter((f) => failedSet.has(f.abs.replace(/\\/g, '/').toLowerCase())
@@ -343,14 +343,14 @@ export function AudioScope({ files, fps, durationFrames, frame, onSeek, failed }
         {loading && <span className="scope-meta">解码中…</span>}
         {!loading && files.length > 0 && (
           <span className="scope-meta mono">
-            {okCount}/{files.length} 可用 · {fmt(totalSec)} 时间轴
+            {okCount}/{files.length} · {fmt(totalSec)}
             {primaryInfo && ` · ${primaryInfo}`}
           </span>
         )}
         {failCount > 0 && <span className="scope-warn" title="预览里这些音频没有加载成功">{failCount} 个加载失败</span>}
 
         {files.length > 0 && (
-          <button className="icon-btn" style={{ width: 22, height: 22 }} title="试听（直接播文件本身）" onClick={() => void toggleTrial()}>
+          <button className="icon-btn" style={{ width: 22, height: 22 }} title="单独试听这个文件（不经过时间线；时间线播放会自动带着音频走）" onClick={() => void toggleTrial()}>
             {trial === 'playing' ? <IconPause size={12} /> : <IconPlay size={12} />}
           </button>
         )}

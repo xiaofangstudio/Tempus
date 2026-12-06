@@ -1,0 +1,1196 @@
+/** ─── Tempus 场景库（Copper 写法）────────────────────────────────────────
+ *
+ * Copper 只是语言；这个文件全是普通函数，没有新关键字、没有新语法。
+ * 缩进成块、括号调用、str/list/fn/for 都还是 Copper 本来的样子；
+ * 中文只写进字符串和注释——语言支持中文名字，但没有中文语法。
+ *
+ *   scene(6)
+ *   color("#0b0e14")
+ *   page("center")
+ *   chapter("开头")
+ *   title("Tempus")
+ *   subtitle("写的是脚本，出的是成片")
+ *   export()
+ *
+ * 需要精确位置时才给数字：
+ *
+ *   text("随便放", 640, 200, 40)
+ *
+ * 入场动画是第二个参数，写字符串：rise / fade / pop / left / right
+ *
+ *   title("Tempus", "rise")
+ *
+ * 2D：rule box dot ring bar poly fill img
+ * 3D：stage cube ball spin
+ * ─────────────────────────────────────────────────────────────────────── */
+
+/* 舞台状态 */
+int __w = 1920
+int __h = 1080
+int __fps = 30
+int __dur = 180
+str __bg = "#0b0e14"
+
+/* 排版游标：page 归零，每加一个元素往下走一格 */
+float __y = 0
+float __at = 0
+str __anchor = "center"
+
+list __layers
+list __marks
+list __objs3
+list __sounds
+list __lights3
+dict __cam3 = {"dist": 900, "orbit": 0, "pitch": 8, "look": 0, "fov": 45}
+dict __parts3 = {}
+bool __use3 = false
+float __orbit = 0
+float __stage_at = 0
+float __spin = 0.5
+dict __last = {}
+int __page_from = 0
+
+/* 常用字符串常量：page(center) 和 page("center") 等价，写法随你 */
+str center = "center"
+str rise = "rise"
+str fade = "fade"
+str pop = "pop"
+str left = "left"
+str right = "right"
+str top = "top"
+str bottom = "bottom"
+
+/* 秒 → 帧 */
+fn __f(sec)
+    return round(sec * __fps)
+
+/* 片长（秒），顺便定帧率 */
+fn scene(seconds, fps = 30)
+    __fps = fps
+    __dur = round(seconds * fps)
+    return __dur
+
+/* 画布尺寸，默认 1920×1080 */
+fn canvas(w, h)
+    __w = w
+    __h = h
+
+/* 背景色 */
+fn color(name)
+    __bg = name
+
+/* 换一页：上一页到此为止，游标回到这一页的起点，时间也可以从这一秒算起 */
+fn page(where = "center", at = -1)
+    /* 上一页的层在这里收尾：截到本页起点，末尾 0.3 秒淡出 */
+    int i = __page_from
+    while (i < len(__layers))
+        dict prev = __layers[i]
+        if (at >= 0)
+            int span = __f(at) - prev["from"]
+            if (span < 1)
+                span = 1
+            prev["dur"] = span
+            prev["exit"] = {"dur": __f(0.3)}
+        i += 1
+    __page_from = len(__layers)
+    __stg_from = len(__layers)
+    __anchor = where
+    __y = 0
+    __at = 0
+    if (at >= 0)
+        __at = at
+
+/* 时间轴上的一格 */
+fn chapter(label, at = -1)
+    float t = at
+    if (t < 0)
+        t = __at
+    dict m = {"t": __f(t), "label": label}
+    add m to __marks
+    return m
+
+/* 排版：算这一行的中心并把游标往下推。__y 记已用高度，块和文字混排不叠 */
+fn __line(size, tall = 0)
+    float base = __h / 2
+    if (__anchor == "top")
+        base = __h * 0.18
+    if (__anchor == "bottom")
+        base = __h * 0.82
+    float hh = size * 0.78
+    if (tall > 0)
+        hh = tall
+    /* 页首第一层落在基准线上：居中页就是居中，顶对齐页就是顶对齐 */
+    if (__y == 0)
+        if (__anchor == "center")
+            __y = -hh / 2
+    float y = base + __y + hh / 2
+    if (__anchor == "bottom")
+        y = base - __y - hh / 2
+    __y += hh + 20
+    __at += 0.16
+    return y
+
+/* 入场修饰词 → enter 参数 */
+fn __motion(layer, motion)
+    dict e = {"dur": 16, "fade": true, "dx": 0, "dy": 26, "scale": 1}
+    if (motion == "fade")
+        e["dy"] = 0
+    if (motion == "pop")
+        e["dy"] = 0
+        e["scale"] = 0.86
+    if (motion == "left")
+        e["dx"] = -70
+        e["dy"] = 0
+    if (motion == "right")
+        e["dx"] = 70
+        e["dy"] = 0
+    layer["enter"] = e
+    return layer
+
+/* 记下一层，标记成"当前元素" */
+fn __put(layer)
+    if (__in_group)
+        add layer to __kids
+        __last = layer
+        return layer
+    add layer to __layers
+    __last = layer
+    __last_i = len(__layers) - 1
+    return layer
+
+/* ── 文本 ─────────────────────────────────────────────────────────────── */
+
+fn title(content, motion = "rise", size = 110)
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": __line(size),
+              "size": size, "color": __ink, "weight": 700, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+fn subtitle(content, motion = "rise", size = 48)
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": __line(size),
+              "size": size, "color": __muted, "weight": 500, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+fn note(content, motion = "fade", size = 30)
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": __line(size),
+              "size": size, "color": __muted, "weight": 400, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* 列表项：居中一块 62% 宽，文字左对齐——项目符号不会把整行推歪 */
+fn bullet(content, motion = "rise")
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": __line(46),
+              "size": 46, "color": __ink, "weight": 500, "from": __f(__at),
+              "align": "left", "w": __w * 0.62}
+    __motion(l, motion)
+    return __put(l)
+
+/* 精确定位那一档：内容是中心点 */
+fn text(content, x, y, size = 48, tone = "#e8ecf5", weight = 500, motion = "fade")
+    dict l = {"type": "text", "text": content, "x": x, "y": y,
+              "size": size, "color": tone, "weight": weight, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* ── 2D ───────────────────────────────────────────────────────────────── */
+
+/* 横线：宽占画布的多少（0~1） */
+fn rule(share = 0.4, tone = "#2a3242")
+    dict l = {"type": "rect", "x": __w / 2, "y": __line(40), "w": __w * share, "h": 2,
+              "color": tone, "radius": 1, "from": __f(__at)}
+    __motion(l, "fade")
+    return __put(l)
+
+/* 方块：宽 高 颜色 圆角 */
+fn box(w, h, tone = "#141a24", radius = 16, motion = "rise")
+    dict l = {"type": "rect", "x": __w / 2, "y": __line(h, h), "w": w, "h": h,
+              "color": tone, "radius": radius, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* 圆点：直径；dx/dy 是相对中心的偏移（组里排一排时用） */
+fn dot(d, tone = "#4f7cff", motion = "pop", dx = 0, dy = 0)
+    dict l = {"type": "rect", "x": __w / 2 + dx, "y": __line(d) + dy, "w": d, "h": d,
+              "color": tone, "radius": d / 2, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* 圆环进度：直径 线宽 进度(0~1) */
+fn ring(d, weight = 8, progress = 0.7, tone = "#4f7cff", dx = 0, dy = 0)
+    dict l = {"type": "ring", "x": __w / 2 + dx, "y": __line(d) + dy, "w": d, "h": d,
+              "color": tone, "thickness": weight, "progress": progress, "from": __f(__at)}
+    __motion(l, "pop")
+    return __put(l)
+
+/* 进度条：宽占比 进度 */
+fn bar(share = 0.5, progress = 0.6, tone = "#4f7cff", dx = 0, dy = 0)
+    dict l = {"type": "bar", "x": __w / 2 + dx, "y": __line(28) + dy, "w": __w * share, "h": 10,
+              "color": tone, "progress": progress, "radius": 5, "from": __f(__at)}
+    __motion(l, "fade")
+    return __put(l)
+
+/* 多边形：点串 "x,y x,y …"，坐标相对自己的中心 */
+fn poly(points, tone = "#a855f7", scale = 1, motion = "pop")
+    dict l = {"type": "poly", "x": __w / 2, "y": __line(160 * scale, 320 * scale), "w": 320 * scale, "h": 320 * scale,
+              "color": tone, "points": points, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* 渐变块：两种颜色，默认横向 */
+fn fill(from_color = "#4f7cff", to_color = "#a855f7", w = 520, h = 180, radius = 20)
+    dict l = {"type": "grad", "x": __w / 2, "y": __line(h, h), "w": w, "h": h,
+              "color": from_color, "color2": to_color, "radius": radius, "from": __f(__at)}
+    __motion(l, "rise")
+    return __put(l)
+
+/* 图片：宽度，高度按原图比例 */
+fn img(src, w = 320, motion = "rise")
+    dict l = {"type": "image", "src": src, "x": __w / 2, "y": __line(w * 0.6),
+              "w": w, "h": w * 0.6, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* ── 3D ───────────────────────────────────────────────────────────────── */
+
+/* 开一个 3D 舞台：之后加的实体都进这一场；和 2D 同帧共存 */
+fn stage(orbit_angle = 0)
+    __use3 = true
+    __orbit = orbit_angle
+    __stage_at = __at
+    return __orbit
+
+/* 3D 立方体：边长 颜色 横向偏移 */
+fn cube(size = 200, tone = "#4f7cff", at_x = 0, motion = "pop")
+    __use3 = true
+    dict o = {"shape": "cube", "size": size, "color": tone, "x": at_x, "spin": __spin}
+    add o to __objs3
+    return o
+
+/* 3D 球：半径 颜色 横向偏移 */
+fn ball(radius = 120, tone = "#a855f7", at_x = 0)
+    __use3 = true
+    dict o = {"shape": "ball", "size": radius, "color": tone, "x": at_x, "spin": __spin}
+    add o to __objs3
+    return o
+
+/* 自转速度（每帧转多少） */
+fn spin(rate = 0.5)
+    __spin = rate
+    return rate
+
+/* ── 补间 ─────────────────────────────────────────────────────────────── */
+
+/* 补间写在元素后面，动的是刚写的那一层 */
+/* 每条都是：从现在的样子变到目标、用多少秒，所以在任何一帧都对得上 */
+list __anim_flat
+int __last_i = -1
+
+fn __anim(prop, from, to, over, ease = "outCubic", loop = false)
+    dict a = {"i": __last_i, "prop": prop, "from": from, "to": to,
+              "t0": __f(__at), "dur": __f(over), "ease": ease, "loop": loop}
+    add a to __anim_flat
+    return a
+
+/* 移动：横向纵向各多少像素 */
+fn drift(dx, dy, over = 0.6, ease = "outCubic")
+    __anim("dx", 0, dx, over, ease)
+    __anim("dy", 0, dy, over, ease)
+
+/* 缩放：从 1 变到多少 */
+fn grow(to, over = 0.6, ease = "outCubic")
+    __anim("scale", 1, to, over, ease)
+
+/* 旋转：转多少度 */
+fn turn(deg, over = 1.0, ease = "outCubic")
+    __anim("rotate", 0, deg, over, ease)
+
+/* 变淡：目标不透明度 0~1 */
+fn dim(to, over = 0.6, ease = "outCubic")
+    __anim("opacity", 1, to, over, ease)
+
+/* 虚化：模糊到多少像素 */
+fn blur(px, over = 0.6, ease = "outCubic")
+    __anim("blur", 0, px, over, ease)
+
+/* 发光：给刚写的那层套一圈光 */
+fn glow(px = 24, tone = "#4f7cff")
+    dict t = __layers[__last_i]
+    t["glow"] = {"px": px, "color": tone}
+    return t
+
+/* 描边 */
+fn edge(px = 2, tone = "#4f7cff")
+    dict t = __layers[__last_i]
+    t["edge"] = {"px": px, "color": tone}
+    return t
+
+/* ── 声音 ─────────────────────────────────────────────────────────────── */
+
+/* 主音量（0~1）：之后写的音乐音效都按它算 */
+float __vol = 1
+
+fn volume(v = 1)
+    __vol = v
+    return v
+
+/* 配乐：铺到片尾。src 相对工程，例如 "assets/bgm.mp3" */
+fn music(src, level = -1, at = 0)
+    float v = level
+    if (v < 0)
+        v = __vol
+    dict a = {"src": src, "volume": v, "at": at}
+    add a to __sounds
+    return a
+
+/* 音效：从第 at 秒起，播它自己的长度 */
+fn sound(src, at = 0, level = -1)
+    float v = level
+    if (v < 0)
+        v = __vol
+    dict a = {"src": src, "volume": v, "at": at, "cut": true}
+    add a to __sounds
+    return a
+
+/* ── 出场 ─────────────────────────────────────────────────────────────── */
+
+/* 收尾：补间分发到各层 → 3D 舞台垫到最底层 → 打一份场景 */
+fn __finish()
+    int k = 0
+    while (k < len(__layers))
+        dict LK = __layers[k]
+        LK["anim"] = []
+        k += 1
+    int j = 0
+    while (j < len(__anim_flat))
+        dict A = __anim_flat[j]
+        int li = A["i"]
+        if (li >= 0)
+            dict LT = __layers[li]
+            list arr = LT["anim"]
+            add A to arr
+            LT["anim"] = arr
+        j += 1
+    /* 叠放顺序：背景叠加层 → 3D 舞台 → 普通 2D 层 */
+    list merged
+    int bi = 0
+    while (bi < len(__backs))
+        add __backs[bi] to merged
+        bi += 1
+    if (__use3)
+        dict s = {"type": "three", "objects": __objs3, "camera": __cam3["dist"],
+                  "orbit": __cam3["orbit"], "pitch": __cam3["pitch"],
+                  "lookY": __cam3["look"], "fov": __cam3["fov"], "from": __f(__stage_at)}
+        if (len(__lights3) > 0)
+            s["lights"] = __lights3
+        if (len(__parts3) > 0)
+            s["particles"] = __parts3
+        add s to merged
+    int li2 = 0
+    while (li2 < len(__layers))
+        add __layers[li2] to merged
+        li2 += 1
+    dict out = {"width": __w, "height": __h, "fps": __fps,
+                "durationInFrames": __dur, "bg": __bg}
+    out["layers"] = merged
+    out["marks"] = __marks
+    out["audio"] = __sounds
+    return out
+
+fn export()
+    dict out = __finish()
+    str body = json.stringify(out, 2)
+    str dest = getenv("TEMPUS_SCENE_OUT")
+    if (strlen(dest) == 0)
+        print(body)
+        return body
+    writefile(dest, body)
+    print(join("场景已交给 Tempus：", len(__layers), " 层 / ", __dur, " 帧"))
+    return body
+
+/* 手动存档 */
+fn exportTo(path)
+    dict out = __finish()
+    str body = json.stringify(out, 2)
+    writefile(path, body)
+    print(join("已写入：", path))
+    return body
+
+/* ── 更多 2D 图元 ─────────────────────────────────────────────────────── */
+
+/* 任意路径：d 是 SVG 指令，坐标以这一层中心为原点；w/h 是 viewBox 大小 */
+fn path(d, w = 320, h = 320, tone = "#4f7cff", stroke = 0, fill = true, motion = "pop", dash = "", dx = 0, dy = 0)
+    dict l = {"type": "path", "d": d, "w": w, "h": h, "x": __w / 2 + dx, "y": __line(h, h) + dy,
+              "color": tone, "stroke": stroke, "fill": fill, "from": __f(__at)}
+    if (strlen(dash) > 0)
+        l["dash"] = dash
+    __motion(l, motion)
+    return __put(l)
+
+/* 折线：点串 "x,y x,y …"，不闭合 */
+fn polyline(points, tone = "#4f7cff", stroke = 3, motion = "pop", dash = "")
+    list pts = split(points, " ")
+    str d = ""
+    int i = 0
+    for p in pts
+        if (i == 0)
+            d = join("M", p)
+        else
+            d = join(d, " L", p)
+        i += 1
+    return path(d, 720, 360, tone, stroke, false, motion, dash)
+
+/* 椭圆：宽高各自定 */
+fn ellipse(w, h, tone = "#4f7cff", stroke = 0, fill = true, motion = "pop", dx = 0, dy = 0)
+    dict l = {"type": "ellipse", "x": __w / 2 + dx, "y": __line(h, h) + dy, "w": w, "h": h,
+              "color": tone, "stroke": stroke, "fill": fill, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* 扇形 / 圆弧：半径、起始角、结束角（角度，顺时针） */
+fn arc(radius, from_deg = 0, to_deg = 300, tone = "#4f7cff", stroke = 0, fill = true, motion = "pop", dx = 0, dy = 0)
+    float a1 = from_deg * 3.14159265 / 180
+    float a2 = to_deg * 3.14159265 / 180
+    float x1 = radius * cos(a1)
+    float y1 = radius * sin(a1)
+    float x2 = radius * cos(a2)
+    float y2 = radius * sin(a2)
+    float sweep = to_deg - from_deg
+    int large = 0
+    if (abs(sweep) > 180)
+        large = 1
+    int dir = 1
+    if (sweep < 0)
+        dir = 0
+    str d = join("M0,0 L", round(x1), ",", round(y1),
+                 " A", radius, ",", radius, " 0 ", large, ",", dir, " ",
+                 round(x2), ",", round(y2), " Z")
+    return path(d, radius * 2, radius * 2, tone, stroke, fill, motion, "", dx, dy)
+
+/* 视频：currentTime 跟着时间轴走，loop 默认循环 */
+fn video(src, w = 640, h = 360, loop = true, motion = "fade")
+    dict l = {"type": "video", "src": src, "x": __w / 2, "y": __line(h, h), "w": w, "h": h,
+              "radius": 12, "loop": loop, "from": __f(__at)}
+    __motion(l, motion)
+    return __put(l)
+
+/* ── 层的效果（作用在刚写的那一层） ───────────────────────────────────── */
+
+/* 打字机：每秒出几个字 */
+fn typewriter(cps = 24)
+    dict t = __layers[__last_i]
+    t["typing"] = cps
+    return t
+
+/* 裁剪：直接写 CSS，例如 "circle(45%)" / "inset(10% 20%)" */
+fn mask(shape)
+    dict t = __layers[__last_i]
+    t["mask"] = shape
+    return t
+
+/* 混合模式："screen" / "overlay" / "multiply" / "lighter" … */
+fn blend(mode)
+    dict t = __layers[__last_i]
+    t["blend"] = mode
+    return t
+
+/* 真阴影：横向 纵向 模糊 颜色 */
+fn shadow(x = 0, y = 12, px = 28, tone = "rgba(0,0,0,0.55)")
+    dict t = __layers[__last_i]
+    t["shadow"] = {"x": x, "y": y, "px": px, "color": tone}
+    return t
+
+/* 渐变方向，默认 90（从上往下） */
+fn gradient_angle(deg)
+    dict t = __layers[__last_i]
+    t["gradAngle"] = deg
+    return t
+
+/* ── 组：把几层装一起，整体位移缩放 ─────────────────────────────────── */
+
+dict __group = {}
+bool __in_group = false
+list __kids
+int __g_from = 0
+
+fn group(x = 0, y = 0, w = 0, h = 0, motion = "fade")
+    dict g = {"type": "group", "x": x, "y": y, "w": w, "h": h, "children": [],
+              "from": __f(__at)}
+    __motion(g, motion)
+    add g to __layers
+    __last = g
+    __last_i = len(__layers) - 1
+    __g_from = len(__kids)
+    __in_group = true
+    return g
+
+fn group_end()
+    list picked
+    int i = __g_from
+    while (i < len(__kids))
+        add __kids[i] to picked
+        i += 1
+    dict g = __layers[__last_i]
+    g["children"] = picked
+    __in_group = false
+
+/* ── 通用补间：任意属性、可循环 ─────────────────────────────────────── */
+
+fn key(prop, from, to, over = 0.6, ease = "outCubic", loop = false)
+    __anim(prop, from, to, over, ease, loop)
+
+/* 宽、高、字号、字距、圆角、进度、描边、字数都有对应写法 */
+fn __now(field)
+    dict t = __layers[__last_i]
+    if (t[field] != null)
+        return t[field]
+    return 0
+
+fn width(to, over = 0.6, ease = "outCubic", loop = false)
+    __anim("w", __now("w"), to, over, ease, loop)
+
+fn height(to, over = 0.6, ease = "outCubic", loop = false)
+    __anim("h", __now("h"), to, over, ease, loop)
+
+fn fontsize(to, over = 0.6, ease = "outCubic", loop = false)
+    __anim("size", __now("size"), to, over, ease, loop)
+
+fn progress(to, from = -1, over = 0.6, ease = "outCubic", loop = false)
+    float start = from
+    if (start < 0)
+        start = 0
+    __anim("progress", start, to, over, ease, loop)
+
+/* ── 3D：几何、材质、灯光、相机、粒子 ───────────────────────────────── */
+
+/* 通用实体：形状 尺寸 颜色 位置 */
+fn solid(shape, size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0, motion = "pop")
+    __use3 = true
+    dict o = {"shape": shape, "size": size, "color": tone,
+              "x": at_x, "y": at_y, "z": at_z, "spin": __spin}
+    add o to __objs3
+    return o
+
+fn plane(size = 300, tone = "#2a3550", at_x = 0, at_y = 0, at_z = 0)
+    return solid("plane", size, tone, at_x, at_y, at_z)
+
+fn cylinder(size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0)
+    return solid("cylinder", size, tone, at_x, at_y, at_z)
+
+fn cone(size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0)
+    return solid("cone", size, tone, at_x, at_y, at_z)
+
+fn torus(size = 200, tone = "#a855f7", at_x = 0, at_y = 0, at_z = 0)
+    return solid("torus", size, tone, at_x, at_y, at_z)
+
+fn ring3d(size = 200, tone = "#22d3ee", at_x = 0, at_y = 0, at_z = 0)
+    return solid("ring", size, tone, at_x, at_y, at_z)
+
+fn tetra(size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0)
+    return solid("tetra", size, tone, at_x, at_y, at_z)
+
+fn octa(size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0)
+    return solid("octa", size, tone, at_x, at_y, at_z)
+
+fn dodeca(size = 200, tone = "#4f7cff", at_x = 0, at_y = 0, at_z = 0)
+    return solid("dodeca", size, tone, at_x, at_y, at_z)
+
+/* 材质：粗糙度、金属度、自发光、线框、透明 */
+fn mat(rough = 0.34, metal = 0.38, emissive = "#000000", wire = false, alpha = 1)
+    dict o = __objs3[len(__objs3) - 1]
+    o["rough"] = rough
+    o["metal"] = metal
+    o["emissive"] = emissive
+    o["wire"] = wire
+    o["alpha"] = alpha
+    return o
+
+/* 自转轴向与速度 */
+fn spin_axis(x = 1, y = 1)
+    dict o = __objs3[len(__objs3) - 1]
+    o["spinX"] = x
+    o["spinY"] = y
+    return o
+
+/* 灯光：类型 ambient / dir / point，颜色、强度、位置 */
+fn light(kind = "dir", tone = "#ffffff", power = 1.5, x = 320, y = 460, z = 700)
+    dict L = {"kind": kind, "color": tone, "power": power, "x": x, "y": y, "z": z}
+    add L to __lights3
+    return L
+
+/* 相机：距离、绕 Y 角、俯角、视线高度、视场角 */
+fn camera(dist = 900, orbit = 0, pitch = 8, look_y = 0, fov = 45)
+    __cam3["dist"] = dist
+    __cam3["orbit"] = orbit
+    __cam3["pitch"] = pitch
+    __cam3["look"] = look_y
+    __cam3["fov"] = fov
+    return __cam3
+
+/* 粒子：数量、散布半径、点大小、颜色、自转 */
+fn particles(count = 800, spread = 620, size = 4, tone = "#8ab4ff", spin = 0.2)
+    __use3 = true
+    __parts3["count"] = count
+    __parts3["spread"] = spread
+    __parts3["size"] = size
+    __parts3["color"] = tone
+    __parts3["spin"] = spin
+    return __parts3
+
+/* ── 节奏 ─────────────────────────────────────────────────────────────── */
+
+/* 节拍时间点（秒）：bpm、个数、起始偏移。返回 list，用 for 卡点 */
+fn beats(bpm = 120, count = 8, offset = 0)
+    list ts
+    float step = 60 / bpm
+    int i = 0
+    while (i < count)
+        add offset + i * step to ts
+        i += 1
+    return ts
+
+/* ── 写起来更舒服：主题、时间、排版、常用组件 ──────────────────────────── */
+
+/* 主题：一次定好主色 / 副色 / 字色，后面 accent() second() ink() 直接用 */
+str __accent = "#4f7cff"
+str __second = "#a855f7"
+str __ink = "#f4f7fd"
+str __muted = "#93a0b8"
+
+fn theme(accent_tone, second_tone = "#a855f7", ink_tone = "#f4f7fd")
+    __accent = accent_tone
+    __second = second_tone
+    __ink = ink_tone
+    return __accent
+
+fn accent()
+    return __accent
+
+fn second()
+    return __second
+
+fn ink()
+    return __ink
+
+fn muted()
+    return __muted
+
+/* 时间：跳到第几秒，或者往后等几秒 */
+fn at(sec)
+    __at = sec
+    return __at
+
+fn wait(sec)
+    __at += sec
+    return __at
+
+/* 让刚写的那层活到第 sec 秒 */
+fn hold(sec)
+    dict t = __layers[__last_i]
+    t["dur"] = __f(sec) - t["from"]
+    return t
+
+/* 放一层但不推进游标（组件内部用） */
+fn __raw(layer)
+    add layer to __layers
+    __last = layer
+    __last_i = len(__layers) - 1
+    return layer
+
+/* 读字段，没有就用 fallback */
+fn __num(layer, field, fallback)
+    if (layer[field] != null)
+        return layer[field]
+    return fallback
+
+/* ── 横排 / 网格 ───────────────────────────────────────────────────────── */
+
+int __row_from = -1
+float __row_gap = 40
+float __row_y0 = 0
+int __grid_from = -1
+int __grid_cols = 2
+float __grid_y0 = 0
+
+/* 横排：row(间距) 到 row_end() 之间写的层，左右均分、对齐到同一条中线 */
+fn row(gap = 40)
+    __row_from = len(__layers)
+    __row_gap = gap
+    __row_y0 = __y
+    return __row_from
+
+fn row_end()
+    if (__row_from < 0)
+        return 0
+    int n = len(__layers) - __row_from
+    float total = 0
+    float maxh = 0
+    int i = __row_from
+    while (i < len(__layers))
+        float ww = __num(__layers[i], "w", 0)
+        float hh = __num(__layers[i], "h", __num(__layers[i], "size", 60))
+        total += ww
+        if (hh > maxh)
+            maxh = hh
+        i += 1
+    if (n > 1)
+        total += __row_gap * (n - 1)
+    float x = __w / 2 - total / 2
+    float cy = __layers[__row_from]["y"]
+    i = __row_from
+    while (i < len(__layers))
+        float ww = __num(__layers[i], "w", 0)
+        __layers[i]["x"] = x + ww / 2
+        __layers[i]["y"] = cy
+        x += ww + __row_gap
+        i += 1
+    float base2 = __h / 2
+    if (__anchor == "top")
+        base2 = __h * 0.18
+    if (__anchor == "bottom")
+        base2 = __h * 0.82
+    __y = cy + maxh / 2 - base2 + 20
+    __row_from = -1
+    return n
+
+/* 网格：grid(几列, 间距) 到 grid_end()，自动换行 */
+fn grid(cols = 2, gap = 40)
+    __grid_from = len(__layers)
+    __grid_cols = cols
+    __row_gap = gap
+    __grid_y0 = __y
+    return __grid_from
+
+fn grid_end()
+    if (__grid_from < 0)
+        return 0
+    int n = len(__layers) - __grid_from
+    if (n <= 0)
+        return 0
+    float cy = __layers[__grid_from]["y"]
+    float prevH = 0
+    float gx = 0
+    int col = 0
+    int i = 0
+    while (i < n)
+        int idx = __grid_from + i
+        if (col == 0)
+            if (i > 0)
+                cy = cy + prevH + __row_gap
+            float mh = 0
+            float tw = 0
+            int k = idx
+            int stop = k + __grid_cols
+            if (stop > len(__layers))
+                stop = len(__layers)
+            while (k < stop)
+                float hk = __num(__layers[k], "h", __num(__layers[k], "size", 60))
+                if (hk > mh)
+                    mh = hk
+                tw = tw + __num(__layers[k], "w", 0)
+                k += 1
+            int cnt = stop - idx
+            if (cnt > 1)
+                tw = tw + __row_gap * (cnt - 1)
+            prevH = mh
+            gx = __w / 2 - tw / 2
+        float ww = __num(__layers[idx], "w", 0)
+        __layers[idx]["x"] = gx + ww / 2
+        __layers[idx]["y"] = cy
+        gx = gx + ww + __row_gap
+        col += 1
+        if (col >= __grid_cols)
+            col = 0
+        i += 1
+    float base3 = __h / 2
+    if (__anchor == "top")
+        base3 = __h * 0.18
+    if (__anchor == "bottom")
+        base3 = __h * 0.82
+    __y = cy + prevH / 2 - base3 + 20
+    __grid_from = -1
+    return n
+
+/* 依次入场：给上一批层排队进场，step 是每层隔多少帧 */
+int __stg_from = 0
+
+fn stagger(step = 4)
+    int i = __stg_from
+    int k = 0
+    while (i < len(__layers))
+        dict e = __layers[i]["enter"]
+        if (e != null)
+            e["delay"] = step * k
+            __layers[i]["enter"] = e
+        k += 1
+        i += 1
+    __stg_from = len(__layers)
+    return k
+
+/* ── 常用组件 ─────────────────────────────────────────────────────────── */
+
+/* 卡片：底色块 + 标题 + 正文，整块算一行 */
+fn card(head, body, w = 560, h = 280, tone = "")
+    str ct = tone
+    if (strlen(ct) == 0)
+        ct = __card_tone
+    float cy = __line(h, h)
+    float cx = __w / 2
+    dict bg = {"type": "rect", "x": cx, "y": cy, "w": w, "h": h,
+               "color": ct, "radius": 22, "stroke": 1, "color2": __line_tone,
+               "from": __f(__at)}
+    __motion(bg, "rise")
+    __raw(bg)
+    dict t1 = {"type": "text", "text": head, "x": cx, "y": cy - h / 2 + 58,
+               "size": 52, "color": __ink, "weight": 700, "from": __f(__at),
+               "enter": {"dur": 14, "dy": 18, "fade": true}}
+    __raw(t1)
+    dict t2 = {"type": "text", "text": body, "x": cx, "y": cy + 26, "size": 34,
+               "color": __muted, "weight": 400, "w": w - 96, "lineHeight": 1.55,
+               "from": __f(__at), "enter": {"dur": 14, "dy": 18, "fade": true}}
+    __raw(t2)
+    return bg
+
+/* 大数字：数字在上、说明在下，横排三个就是一组指标 */
+fn kpi(value, label, w = 340, h = 170, tone = "")
+    str c = tone
+    if (strlen(c) == 0)
+        c = __accent
+    float cy = __line(h, h)
+    list kids
+    dict bg = {"type": "rect", "x": 0, "y": 0, "w": w, "h": h,
+               "color": __card_tone, "radius": 18}
+    add bg to kids
+    dict v = {"type": "text", "text": value, "x": 0, "y": -26, "size": 76,
+              "color": c, "weight": 700}
+    add v to kids
+    dict n = {"type": "text", "text": label, "x": 0, "y": 50, "size": 28,
+              "color": __muted, "weight": 500}
+    add n to kids
+    dict g = {"type": "group", "x": __w / 2, "y": cy, "w": w, "h": h,
+              "children": kids, "from": __f(__at)}
+    __motion(g, "pop")
+    return __put(g)
+
+/* 引言：左边一根竖线，右边大字 */
+fn quote(content, who = "", tone = "")
+    str c = tone
+    if (strlen(c) == 0)
+        c = __accent
+    float cy = __line(130, 130)
+    dict bar1 = {"type": "rect", "x": __w / 2 - 400, "y": cy, "w": 6, "h": 120,
+                 "color": c, "radius": 3, "from": __f(__at)}
+    __motion(bar1, "fade")
+    __raw(bar1)
+    dict q = {"type": "text", "text": content, "x": __w / 2 + 20, "y": cy - 16,
+              "size": 48, "color": __ink, "weight": 500, "align": "left",
+              "w": 760, "lineHeight": 1.5, "from": __f(__at),
+              "enter": {"dur": 14, "dy": 16, "fade": true}}
+    __raw(q)
+    if (strlen(who) > 0)
+        dict a = {"type": "text", "text": who, "x": __w / 2 + 20, "y": cy + 68,
+                  "size": 30, "color": __muted, "weight": 400, "align": "left",
+                  "w": 760, "from": __f(__at), "enter": {"dur": 14, "fade": true}}
+        __raw(a)
+    return q
+
+/* 小标签：胶囊底 + 一行字，宽度按字数估 */
+fn chip(label, tone = "")
+    str c = tone
+    if (strlen(c) == 0)
+        c = __accent
+    float cy = __line(46, 46)
+    float cw = strlen(label) * 15 + 56
+    dict bg = {"type": "rect", "x": __w / 2, "y": cy, "w": cw, "h": 46,
+               "color": "rgba(125,145,180,0.16)", "radius": 23, "from": __f(__at)}
+    __motion(bg, "pop")
+    __raw(bg)
+    dict t = {"type": "text", "text": label, "x": __w / 2, "y": cy, "size": 28,
+              "color": c, "weight": 600, "from": __f(__at),
+              "enter": {"dur": 12, "fade": true}}
+    __raw(t)
+    return bg
+
+/* 编号要点：传一个 list，序号自己加 */
+fn steps(items, motion = "rise")
+    int n = 1
+    for it in items
+        bullet(join(n, ".  ", it), motion)
+        n += 1
+    return n - 1
+
+/* 一页标题 + 要点，最常用的一页 */
+fn slide(head, points, at_sec = -1, where = "top")
+    page(where, at_sec)
+    title(head)
+    for p in points
+        bullet(p)
+    return len(__layers)
+
+/* 封面 */
+fn cover(head, sub = "", foot = "")
+    page("center")
+    title(head)
+    if (strlen(sub) > 0)
+        subtitle(sub)
+    if (strlen(foot) > 0)
+        note(foot)
+    return len(__layers)
+
+/* ── 背景叠加层（永远垫在最底下） ─────────────────────────────────────── */
+
+list __backs
+
+fn __back(layer)
+    add layer to __backs
+    return layer
+
+/* 胶片颗粒 */
+fn grain(amount = 0.06, at_sec = 0)
+    dict l = {"type": "noise", "x": 0, "y": 0, "amount": amount, "from": __f(at_sec)}
+    return __back(l)
+
+/* 网格背景 */
+fn grid_bg(step = 80, tone = "", at_sec = 0)
+    str c = tone
+    if (strlen(c) == 0)
+        c = __grid_tone
+    dict l = {"type": "gridbg", "x": 0, "y": 0, "step": step, "color": c, "from": __f(at_sec)}
+    return __back(l)
+
+/* 暗角 */
+fn vignette(amount = 0.55, at_sec = 0)
+    dict l = {"type": "vignette", "x": 0, "y": 0, "amount": amount, "from": __f(at_sec)}
+    return __back(l)
+
+/* 点阵背景 */
+fn dotfield(step = 28, size = 1.4, tone = "", at_sec = 0)
+    str c = tone
+    if (strlen(c) == 0)
+        c = __dot_tone
+    dict l = {"type": "dots", "x": 0, "y": 0, "step": step, "amount": size, "color": c, "from": __f(at_sec)}
+    return __back(l)
+
+/* ── 文字与图层的细效果（作用在刚写的那一层） ─────────────────────────── */
+
+fn text_gradient(deg, from_color, to_color)
+    dict t = __layers[__last_i]
+    t["gradient"] = [from_color, to_color]
+    t["gradientAngle"] = deg
+    return t
+
+fn text_outline(px = 2, tone = "#0b0e14")
+    dict t = __layers[__last_i]
+    t["textStroke"] = px
+    t["textStrokeColor"] = tone
+    return t
+
+/* 马克笔：文字下半截铺一条色带 */
+fn pen(ratio = 0.36, tone = "rgba(79,124,255,0.38)")
+    dict t = __layers[__last_i]
+    t["highlight"] = ratio
+    t["color2"] = tone
+    return t
+
+/* 任意 CSS 滤镜，例如 tint("grayscale(1) contrast(1.2)") */
+fn tint(css)
+    dict t = __layers[__last_i]
+    t["cssFilter"] = css
+    return t
+
+/* ── 循环动效与路径 ───────────────────────────────────────────────────── */
+
+/* 呼吸：透明度来回 */
+fn pulse(over = 1.2, low = 0.55)
+    __anim("opacity", 1, low, over, "inOutQuad", true)
+
+/* 上下浮 */
+fn float(px = 14, over = 2)
+    __anim("dy", 0, -px, over, "inOutQuad", true)
+
+/* 自转不停 */
+fn spin_forever(over = 4)
+    __anim("rotate", 0, 360, over, "linear", true)
+
+/* 沿路径走：d 是 SVG 路径，over 秒走完 */
+fn along(d, over = 2, ease = "inOutCubic")
+    dict t = __layers[__last_i]
+    t["along"] = d
+    t["dist"] = 0
+    __anim("dist", 0, 100, over, ease)
+    return t
+
+/* ── 再进一步：浅色主题、数字滚动、表格、代码块、页脚、垂直居中 ────────── */
+
+str __card_tone = "#151b25"
+str __line_tone = "#2a3444"
+str __grid_tone = "rgba(255,255,255,0.05)"
+str __dot_tone = "rgba(255,255,255,0.10)"
+int __pageno = 0
+
+/* 深色底（默认就是这套，写出来只是让主题能一眼切换）*/
+fn dark_theme(card_tone = "#151b25", line_tone = "#2a3444")
+    __bg = "#0b0e14"
+    __accent = "#4f7cff"
+    __second = "#a855f7"
+    __ink = "#f4f7fd"
+    __muted = "#93a0b8"
+    __card_tone = card_tone
+    __line_tone = line_tone
+    __grid_tone = "rgba(255,255,255,0.05)"
+    __dot_tone = "rgba(255,255,255,0.10)"
+    return __bg
+
+/* 浅色底：白底深字，卡片、表格、网格一起换色 */
+fn light_theme(accent_tone = "#2f6bff", card_tone = "#ffffff", line_tone = "#dde4ef")
+    __bg = "#f7f9fc"
+    __accent = accent_tone
+    __ink = "#131a26"
+    __muted = "#5c6a7d"
+    __card_tone = card_tone
+    __line_tone = line_tone
+    __grid_tone = "rgba(20,35,60,0.06)"
+    __dot_tone = "rgba(20,35,60,0.16)"
+    return __bg
+
+/* 主动留白：游标往下挪一段 */
+fn space(px = 40)
+    __y += px
+    return __y
+
+/* 大数字：从 0 滚到目标值，千分位自动加 */
+fn number(value, label = "", over = 1.2, decimals = 0, size = 120)
+    float y = __line(size, size + 76)
+    dict num = {"type": "text", "text": "{}", "x": __w / 2, "y": y, "size": size,
+                "color": __accent, "weight": 700, "from": __f(__at)}
+    num["count"] = {"from": 0, "to": value, "decimals": decimals}
+    __motion(num, "rise")
+    __put(num)
+    __anim("count", 0, value, over, "outCubic")
+    if (strlen(label) > 0)
+        dict lb = {"type": "text", "text": label, "x": __w / 2, "y": y + size / 2 + 30,
+                   "size": 30, "color": __muted, "weight": 400, "from": __f(__at),
+                   "enter": {"dur": 14, "fade": true}}
+        __put(lb)
+    return num
+
+/* 表格：表头 + 若干行，列宽均分，隔行浅底 */
+fn table(headers, rows, w = 1140, row_h = 82, size = 36)
+    int cols = len(headers)
+    int nrows = len(rows) + 1
+    float colw = w / cols
+    float total = nrows * row_h
+    float y0 = __line(total, total)
+    float left = __w / 2 - w / 2
+    int fill = 0
+    int r = 0
+    while (r < nrows)
+        float ry = y0 - total / 2 + row_h * (r + 0.5)
+        if (r == 0)
+            dict hb = {"type": "rect", "x": __w / 2, "y": ry, "w": w, "h": row_h,
+                       "color": __card_tone, "radius": 14,
+                       "stroke": 1, "color2": __line_tone, "from": __f(__at)}
+            __raw(hb)
+            dict ln = {"type": "rect", "x": __w / 2, "y": ry + row_h / 2, "w": w, "h": 2,
+                       "color": __accent, "from": __f(__at)}
+            __raw(ln)
+        else
+            if (fill == 0)
+                dict zb = {"type": "rect", "x": __w / 2, "y": ry, "w": w, "h": row_h,
+                           "color": "rgba(125,145,180,0.10)", "radius": 12, "from": __f(__at)}
+                __raw(zb)
+                fill = 1
+            else
+                fill = 0
+        int c = 0
+        while (c < cols)
+            str cell = headers[c]
+            if (r > 0)
+                cell = rows[r - 1][c]
+            dict tx = {"type": "text", "text": cell, "x": left + colw * (c + 0.5), "y": ry,
+                       "size": size, "color": __ink, "weight": 500, "align": "center",
+                       "from": __f(__at), "enter": {"dur": 14, "fade": true}}
+            if (r == 0)
+                tx["weight"] = 700
+                tx["color"] = __accent
+            __raw(tx)
+            c += 1
+        r += 1
+    __y += (nrows - 1) * row_h + 40
+    return total
+
+/* 代码块：深底圆角，传 list 一行一项 */
+fn code(lines, w = 1140, size = 32, title = "")
+    int n = len(lines)
+    float lh = size * 1.6
+    float h = n * lh + 96
+    float cy = __line(h, h)
+    str body = ""
+    int i = 0
+    for ln in lines
+        if (i > 0)
+            body = join(body, "\n", ln)
+        else
+            body = ln
+        i += 1
+    dict bg = {"type": "rect", "x": __w / 2, "y": cy, "w": w, "h": h,
+               "color": "#0d1219", "radius": 18, "stroke": 1, "color2": "#232c3b",
+               "from": __f(__at)}
+    __motion(bg, "rise")
+    __raw(bg)
+    dict tx = {"type": "text", "text": body, "x": __w / 2 - w / 2 + 44, "y": cy,
+               "size": size, "color": "#c9d4e7", "weight": 400, "align": "left",
+               "w": w - 88, "lineHeight": 1.6, "mono": true, "from": __f(__at),
+               "enter": {"dur": 14, "fade": true}}
+    __raw(tx)
+    if (strlen(title) > 0)
+        dict tp = {"type": "text", "text": title, "x": __w / 2 - w / 2 + 44, "y": cy - h / 2 - 34,
+                   "size": 28, "color": __muted, "weight": 500, "align": "left", "w": 800,
+                   "from": __f(__at), "enter": {"dur": 12, "fade": true}}
+        __raw(tp)
+    return bg
+
+/* 页脚：左下角一行小字，右下角自动页码，不占排版游标 */
+fn footer(text = "", show_no = true)
+    float y = __h - 58
+    if (strlen(text) > 0)
+        dict f = {"type": "text", "text": text, "x": 104, "y": y, "size": 30,
+                  "color": __muted, "weight": 400, "align": "left", "w": 720,
+                  "from": __f(__at), "enter": {"dur": 12, "fade": true}}
+        __raw(f)
+    if (show_no)
+        __pageno += 1
+        dict p = {"type": "text", "text": join("", __pageno, ""), "x": __w - 104, "y": y, "size": 30,
+                  "size": 26, "color": __muted, "weight": 500, "align": "right", "w": 200,
+                  "from": __f(__at), "enter": {"dur": 12, "fade": true}}
+        __raw(p)
+    return __pageno
+
+/* 这一页整体垂直居中：内容高度不一时不用自己数 */
+fn balance(pad = 0)
+    float lo = 100000
+    float hi = -100000
+    int i = __page_from
+    while (i < len(__layers))
+        dict l = __layers[i]
+        if (l["type"] != "three")
+            float yy = __num(l, "y", __h / 2)
+            float hh = __num(l, "h", 0)
+            if (hh == 0)
+                hh = __num(l, "size", 60) * 1.4
+            if (yy - hh / 2 < lo)
+                lo = yy - hh / 2
+            if (yy + hh / 2 > hi)
+                hi = yy + hh / 2
+        i += 1
+    if (hi <= lo)
+        return 0
+    float shift = __h / 2 - (lo + hi) / 2 + pad
+    i = __page_from
+    while (i < len(__layers))
+        dict l2 = __layers[i]
+        if (l2["type"] != "three")
+            l2["y"] = __num(l2, "y", __h / 2) + shift
+        i += 1
+    __y += shift
+    return shift

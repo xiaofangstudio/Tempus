@@ -86,12 +86,17 @@ export async function compileProject(
   projectDir: string,
   entryRel: string
 ): Promise<CompileResult> {
+  const root = projectDir.replace(/[\\/]+$/, '');
+
+  /* Copper 工程：不走 esbuild。脚本在编译期把自己算成一份场景 JSON，
+   * 这里只负责把它塞进注入文档，由 vendor 的 registerScene 渲染。 */
+  if (/\.co$/i.test(entryRel)) return compileCopper(root, entryRel);
+
   try {
     await ensureEsbuild();
   } catch (e) {
     return { ok: false, error: String(e instanceof Error ? e.message : e) };
   }
-  const root = projectDir.replace(/[\\/]+$/, '');
 
   /* 源码来源：优先用 project_bundle 建立的内存缓存；
    * 没有缓存才走一次 fs_read_sources（旧路径，仍然保留作兜底）。 */
@@ -220,6 +225,32 @@ export async function compileProject(
 
 type ReadFn = (p: string) => Promise<string | null>;
 
+/* Copper 分支：跑一遍脚本，取回场景 JSON，拼成一小段注入脚本。
+ * 这里完全没有"编译"概念——Copper 的循环与函数已经在它自己那侧跑完了。 */
+async function compileCopper(root: string, entryRel: string): Promise<CompileResult> {
+  const abs = root + '/' + entryRel.replace(/\\/g, '/');
+  let raw: string;
+  try {
+    raw = await api.copperBuild(abs);
+  } catch (e) {
+    const msg = String(e instanceof Error ? e.message : e).replace(/^Error:\s*/, '');
+    return { ok: false, error: msg };
+  }
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw);
+  } catch (e) {
+    return {
+      ok: false,
+      error: 'Copper 交回来的不是合法 JSON：' + String(e instanceof Error ? e.message : e)
+        + '\n检查 export() 前是否把场景拼成了 dict/list。'
+    };
+  }
+  const json = JSON.stringify(doc);
+  const userJs = `window.__TEMPUS_SCENE__=${json};\nwindow.KR.registerScene(window.__TEMPUS_SCENE__);`;
+  return { ok: true, userJs, userCss: '' };
+}
+
 /* 按 Node 解析规则找裸导入：从 importer 目录逐级向上，在 node_modules 里找。
  * 支持 package.json 的 module / main，以及常见的 index 兜底。 */
 async function resolveNodeModule(spec: string, importer: string, root: string, read: ReadFn): Promise<string | null> {
@@ -295,7 +326,8 @@ export function buildDocument(
   userJs: string,
   userCss: string,
   compId: string | null,
-  mediaTable?: Record<string, string>
+  mediaTable?: Record<string, string>,
+  autoMusic?: { src: string; volume?: number } | null
 ): string {
   const c = JSON.stringify(compId);
   const style = userCss ? `<style>${userCss.replace(/<\/style/gi, '<\\/style')}</style>` : '';
@@ -303,10 +335,14 @@ export function buildDocument(
   const media = mediaTable && Object.keys(mediaTable).length
     ? `<script>window.__MEDIA=${safeScript(JSON.stringify(mediaTable))}</script>`
     : '';
+  /* 工程配乐兜底：assets 里叫 bgm/music 的文件，代码不写 Audio 也会跟着播放头响 */
+  const music = autoMusic?.src
+    ? `<script>window.__AUTO_MUSIC=${safeScript(JSON.stringify(autoMusic))}</script>`
+    : '';
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;padding:0;background:#000;overflow:hidden}
 #root{position:fixed;inset:0}
-</style>${media}<script>${safeScript(vendorJs)}</script>${style}</head>
+</style>${media}${music}<script>${safeScript(vendorJs)}</script>${style}</head>
 <body><div id="root"></div><script>${safeScript(userJs)}</script><script>window.KR.init({compId:${c}})</script></body></html>`;
 }
 
@@ -333,13 +369,15 @@ export function buildDocumentCached(
   userJs: string,
   userCss: string,
   compId: string | null,
-  mediaTable?: Record<string, string>
+  mediaTable?: Record<string, string>,
+  autoMusic?: { src: string; volume?: number } | null
 ): string {
   const mk = mediaKey(mediaTable);
-  const key = `${String(compId)}|${hashStr(userJs)}|${hashStr(userCss)}|${userJs.length}|${userCss.length}|${mk}`;
+  const am = autoMusic?.src ? `${autoMusic.src}:${autoMusic.volume ?? ''}` : '';
+  const key = `${String(compId)}|${hashStr(userJs)}|${hashStr(userCss)}|${userJs.length}|${userCss.length}|${mk}|${hashStr(am)}`;
   const hit = docCache.get(key);
   if (hit) return hit;
-  const doc = buildDocument(vendorJs, userJs, userCss, compId, mediaTable);
+  const doc = buildDocument(vendorJs, userJs, userCss, compId, mediaTable, autoMusic);
   if (docCache.size > 32) docCache.clear(); // 简单防洪
   docCache.set(key, doc);
   return doc;

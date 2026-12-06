@@ -168,6 +168,9 @@ export const api = {
   gitRun: (dir: string, args: string[]) =>
     invoke<{ code: number; stdout: string; stderr: string }>('git_run', { dir, args }),
 
+  /* Copper：跑一遍脚本，拿回它算好的场景 JSON */
+  copperBuild: (entry: string) => invoke<string>('copper_build', { entry }),
+
   recentRemove: (path: string) => invoke<void>('recent_remove', { path })
 };
 

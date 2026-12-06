@@ -1,0 +1,48 @@
+/** Tempus · Copper 标准工程
+ *
+ * 这是一段普通的 Copper 程序：str 声明、list 装数据、fn 封装一幕、for 批量出层，
+ * 最后 export() 把场景交给 Tempus。
+ *
+ * 关键字全英文；中文只出现在字符串和注释里——语言支持中文名字，但没有中文语法。
+ * Tempus 相对 Copper 只多了一批函数（lib/tempus.co），写法一个字没改。
+ *
+ * 排版自己算，不写坐标；想换片就改上面三个变量，结构不用动。
+ *
+ * 想加音乐：把文件放 assets/ 命名成 bgm.mp3（或 music.mp3）就会自动跟着播；
+ * 也可以显式写一句 music("assets/你的文件.mp3", 0.7)。 */
+
+import json
+import "lib/tempus.co"
+
+str headline = "Tempus"
+str subline = "写的是脚本，出的是成片"
+list points = ["循环由 Copper 跑完", "画面只认一份场景", "2D 和 3D 都能写"]
+
+scene(8, __FPS__)
+color("#0b0e14")
+
+/* 一幕 = 换页 + 时间轴上一格 */
+fn scene_at(name, sec)
+    page("center", sec)
+    chapter(name, sec)
+
+scene_at("开场", 0)
+title(headline)
+glow(34, "#3d6bff")
+subtitle(subline)
+note("小方工作室")
+
+scene_at("能力", 2.6)
+rule(0.36)
+for one in points
+    bullet(one)
+ring(150, 12, 0.86)
+drift(0, -40, 2)
+
+scene_at("收尾", 5.4)
+title("开始写吧")
+subtitle("改一行，立刻看到")
+rule(0.24)
+bar(0.36, 0.8)
+
+export()

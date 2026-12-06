@@ -1,0 +1,17 @@
+/** Tempus · Copper 空白工程
+ *
+ * 一句一层，从上往下堆。保存就重编译，右边立刻能看到。
+ * 想加东西：title / subtitle / bullet / dot / rule / bar / cube … 都是函数，带括号调用。 */
+
+import json
+import "lib/tempus.co"
+
+scene(5, __FPS__)
+color("#101318")
+
+page("center")
+chapter("开场", 0)
+title("新的工程")
+subtitle("一个场景、几行代码")
+
+export()
