@@ -1,6 +1,11 @@
 {
   "skills": [
     {
+      "name": "Tempus Copper 场景写法（AI 必读）",
+      "file": "tempus-copper.md",
+      "desc": "Copper 工程怎么写：语法铁律、140 个函数签名、三套模板、十条坑、验证方法。动 .co 文件前先读这份。"
+    },
+    {
       "name": "Remotion 官方最佳实践（总纲）",
       "file": "remotion-official.md",
       "desc": "整理自 remotion-dev/skills：帧纯函数、最小帧订阅、内联插值、禁 CSS 动画、素材/时间/性能/验收总纲。"

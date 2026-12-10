@@ -50,6 +50,10 @@ float __spin = 0.5
 dict __last = {}
 int __page_from = 0
 
+/* 页间转场：transition(...) 设一次，之后翻页都按这个方式退场 */
+str __trans = "fade"
+float __trans_over = 0.45
+
 /* 常用字符串常量：page(center) 和 page("center") 等价，写法随你 */
 str center = "center"
 str rise = "rise"
@@ -63,6 +67,29 @@ str bottom = "bottom"
 /* 秒 → 帧 */
 fn __f(sec)
     return round(sec * __fps)
+
+/* 上一页怎么退场：fade / push / back / up / zoom / wipe / cut */
+fn __exit(layer)
+    dict e = {"dur": __f(__trans_over), "fade": true}
+    if (__trans == "cut")
+        e["dur"] = 1
+        e["fade"] = false
+    if (__trans == "push")
+        e["dx"] = 0 - __w * 0.92
+        e["fade"] = false
+    if (__trans == "back")
+        e["dx"] = __w * 0.92
+        e["fade"] = false
+    if (__trans == "up")
+        e["dy"] = 0 - __h * 0.9
+        e["fade"] = false
+    if (__trans == "zoom")
+        e["scale"] = 1.16
+    if (__trans == "wipe")
+        e["wipe"] = 100
+        e["fade"] = false
+    layer["exit"] = e
+    return e
 
 /* 片长（秒），顺便定帧率 */
 fn scene(seconds, fps = 30)
@@ -90,7 +117,7 @@ fn page(where = "center", at = -1)
             if (span < 1)
                 span = 1
             prev["dur"] = span
-            prev["exit"] = {"dur": __f(0.3)}
+            __exit(prev)
         i += 1
     __page_from = len(__layers)
     __stg_from = len(__layers)
@@ -225,7 +252,7 @@ fn ring(d, weight = 8, progress = 0.7, tone = "#4f7cff", dx = 0, dy = 0)
 
 /* 进度条：宽占比 进度 */
 fn bar(share = 0.5, progress = 0.6, tone = "#4f7cff", dx = 0, dy = 0)
-    dict l = {"type": "bar", "x": __w / 2 + dx, "y": __line(28) + dy, "w": __w * share, "h": 10,
+    dict l = {"type": "bar", "x": __w / 2 + dx, "y": __line(28) + 16 + dy, "w": __w * share, "h": 10,
               "color": tone, "progress": progress, "radius": 5, "from": __f(__at)}
     __motion(l, "fade")
     return __put(l)
@@ -834,18 +861,30 @@ fn card(head, body, w = 560, h = 280, tone = "")
     str ct = tone
     if (strlen(ct) == 0)
         ct = __card_tone
-    float cy = __line(h, h)
+    /* 正文多少字决定卡片多高：不用自己数行，也不会压到下一块 */
+    float per = (w - 96) / 34
+    float nbody = strlen(body)
+    float lines = ceil(nbody / per)
+    if (lines < 1)
+        lines = 1
+    float hh = 118 + lines * 34 * 1.55 + 34
+    if (hh < h)
+        hh = h
+    float cy = __line(hh, hh)
     float cx = __w / 2
-    dict bg = {"type": "rect", "x": cx, "y": cy, "w": w, "h": h,
+    dict bg = {"type": "rect", "x": cx, "y": cy, "w": w, "h": hh,
                "color": ct, "radius": 22, "stroke": 1, "color2": __line_tone,
                "from": __f(__at)}
     __motion(bg, "rise")
     __raw(bg)
-    dict t1 = {"type": "text", "text": head, "x": cx, "y": cy - h / 2 + 58,
+    dict t1 = {"type": "text", "text": head, "x": cx, "y": cy - hh / 2 + 58,
                "size": 52, "color": __ink, "weight": 700, "from": __f(__at),
                "enter": {"dur": 14, "dy": 18, "fade": true}}
     __raw(t1)
-    dict t2 = {"type": "text", "text": body, "x": cx, "y": cy + 26, "size": 34,
+    float band_top = cy - hh / 2 + 108
+    float band_bot = cy + hh / 2 - 44
+    float body_y = (band_top + band_bot) / 2
+    dict t2 = {"type": "text", "text": body, "x": cx, "y": body_y, "size": 34,
                "color": __muted, "weight": 400, "w": w - 96, "lineHeight": 1.55,
                "from": __f(__at), "enter": {"dur": 14, "dy": 18, "fade": true}}
     __raw(t2)
@@ -923,8 +962,14 @@ fn steps(items, motion = "rise")
 fn slide(head, points, at_sec = -1, where = "top")
     page(where, at_sec)
     title(head)
-    for p in points
-        bullet(p)
+    int i = 0
+    while (i < len(points))
+        dict l = {"type": "text", "text": points[i], "x": __w / 2, "y": __line(44),
+                  "size": 44, "color": __muted, "weight": 500, "from": __f(__at),
+                  "align": "left", "w": 860}
+        __motion(l, "rise")
+        __put(l)
+        i += 1
     return len(__layers)
 
 /* 封面 */
@@ -1024,8 +1069,8 @@ fn along(d, over = 2, ease = "inOutCubic")
 
 str __card_tone = "#151b25"
 str __line_tone = "#2a3444"
-str __grid_tone = "rgba(255,255,255,0.05)"
-str __dot_tone = "rgba(255,255,255,0.10)"
+str __grid_tone = "rgba(255,255,255,0.07)"
+str __dot_tone = "rgba(255,255,255,0.14)"
 int __pageno = 0
 
 /* 深色底（默认就是这套，写出来只是让主题能一眼切换）*/
@@ -1037,8 +1082,8 @@ fn dark_theme(card_tone = "#151b25", line_tone = "#2a3444")
     __muted = "#93a0b8"
     __card_tone = card_tone
     __line_tone = line_tone
-    __grid_tone = "rgba(255,255,255,0.05)"
-    __dot_tone = "rgba(255,255,255,0.10)"
+    __grid_tone = "rgba(255,255,255,0.07)"
+    __dot_tone = "rgba(255,255,255,0.14)"
     return __bg
 
 /* 浅色底：白底深字，卡片、表格、网格一起换色 */
@@ -1160,7 +1205,7 @@ fn footer(text = "", show_no = true)
         __raw(f)
     if (show_no)
         __pageno += 1
-        dict p = {"type": "text", "text": join("", __pageno, ""), "x": __w - 104, "y": y, "size": 30,
+        dict p = {"type": "text", "text": join("", __pageno, ""), "x": __w - 104, "y": y,
                   "size": 26, "color": __muted, "weight": 500, "align": "right", "w": 200,
                   "from": __f(__at), "enter": {"dur": 12, "fade": true}}
         __raw(p)
@@ -1194,3 +1239,140 @@ fn balance(pad = 0)
         i += 1
     __y += shift
     return shift
+
+/* ── 整片级：页间转场、字幕、图表、图片运镜 ──────────────────────────── */
+
+/* 页间转场：写在 page 之前，决定上一页整页怎么走；fade push back up zoom wipe cut */
+fn transition(kind = "fade", over = 0.45)
+    __trans = kind
+    __trans_over = over
+
+/* 一句字幕：默认贴底部安全区，写完自动把时间挪给下一句 */
+fn caption(content, size = 44, y = 0)
+    if (y == 0)
+        y = __h * 0.83
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": y, "size": size,
+              "color": __muted, "weight": 600, "from": __f(__at),
+              "dur": __f(1.4), "exit": {"dur": __f(0.25)}}
+    __put(l)
+    __at += 0.5
+    return l
+
+/* 卡拉 OK 字幕：per 秒内从第一个字亮到最后一个字，连续写多句自动排队 */
+fn karaoke(content, per = 0, size = 44, y = 0, hot = "")
+    if (y == 0)
+        y = __h * 0.91
+    int n = strlen(content)
+    float span = per
+    if (span <= 0)
+        span = n / 9
+        if (span < 0.8)
+            span = 0.8
+    dict l = {"type": "text", "text": content, "x": __w / 2, "y": y, "size": size,
+              "color": __muted, "weight": 600, "from": __f(__at),
+              "dur": __f(span + 0.35), "exit": {"dur": __f(0.2)}}
+    l["hot"] = __accent
+    if (hot != "")
+        l["hot"] = hot
+    __put(l)
+    __anim("chars", 0, n, span, "linear")
+    __at += span + 0.1
+    return l
+
+/* 柱状图：values 是数字列表，自动按最大值归一，逐根长出来 */
+fn chart(values, w = 900, h = 300, tone = "")
+    if (tone == "")
+        tone = __accent
+    float maxv = 0
+    int i = 0
+    while (i < len(values))
+        float v = values[i]
+        if (v > maxv)
+            maxv = v
+        i += 1
+    if (maxv <= 0)
+        maxv = 1
+    float cy = __line(h, h)
+    float base = cy + h / 2
+    float n = len(values)
+    float bw = w / (n * 1.7)
+    float gap = bw * 0.7
+    float total = n * bw + (n - 1) * gap
+    float startx = __w / 2 - total / 2 + bw / 2
+    float t = __at
+    int k = 0
+    while (k < n)
+        float v2 = values[k]
+        float bh = h * v2 / maxv
+        if (bh < 6)
+            bh = 6
+        float cx = startx + k * (bw + gap)
+        __at = t + k * 0.08
+        dict b = {"type": "rect", "x": cx, "y": base - bh / 2, "w": bw, "h": bh,
+                  "color": tone, "radius": 6, "from": __f(__at),
+                  "enter": {"dur": 8, "fade": true}}
+        __put(b)
+        __anim("h", 0, bh, 0.55, "outCubic")
+        k += 1
+    __at = t + 0.35
+    return base
+
+/* 折线图：values 是数字列表，从左到右连成一条线 */
+fn line_chart(values, w = 900, h = 300, tone = "", stroke = 4)
+    if (tone == "")
+        tone = __second
+    float maxv = 0
+    int i = 0
+    while (i < len(values))
+        float v = values[i]
+        if (v > maxv)
+            maxv = v
+        i += 1
+    if (maxv <= 0)
+        maxv = 1
+    float step = 0
+    if (len(values) > 1)
+        step = w / (len(values) - 1)
+    str d = ""
+    i = 0
+    while (i < len(values))
+        float v2 = values[i]
+        float x = 0 - w / 2 + i * step
+        float y = h / 2 - h * v2 / maxv
+        if (i == 0)
+            d = join("M", round(x), ",", round(y))
+        else
+            d = join(d, " L", round(x), ",", round(y))
+        i += 1
+    return path(d, w, h, tone, stroke, false, "fade")
+
+/* 图片运镜：Ken Burns，over 秒内从 1 推到 zoom；圆角裁剪，不溢出 */
+fn photo(src, w = 720, h = 440, over = 3, zoom = 1.12, radius = 18)
+    float cy = __line(h, h)
+    dict im = {"type": "img", "src": src, "x": 0, "y": 0, "w": w, "h": h, "from": __f(__at)}
+    list an
+    dict a1 = {"prop": "scale", "from": 1, "to": zoom, "t0": __f(__at), "dur": __f(over), "ease": "linear"}
+    add a1 to an
+    im["anim"] = an
+    dict g = {"type": "group", "x": __w / 2, "y": cy, "w": w, "h": h, "from": __f(__at)}
+    list kids
+    add im to kids
+    g["children"] = kids
+    g["mask"] = join("inset(0 round ", radius, "px)")
+    g["enter"] = {"dur": 14, "fade": true}
+    return __put(g)
+
+/* 图片贴到任意位置（角落台标、画中画），不用占排版游标 */
+fn photo_at(src, x, y, w = 420, h = 260, radius = 14, over = 2, zoom = 1.06)
+    dict im = {"type": "img", "src": src, "x": 0, "y": 0, "w": w, "h": h, "from": __f(__at)}
+    list an
+    dict a1 = {"prop": "scale", "from": 1, "to": zoom, "t0": __f(__at), "dur": __f(over), "ease": "linear"}
+    add a1 to an
+    im["anim"] = an
+    dict g = {"type": "group", "x": x, "y": y, "w": w, "h": h, "from": __f(__at)}
+    list kids
+    add im to kids
+    g["children"] = kids
+    g["mask"] = join("inset(0 round ", radius, "px)")
+    g["enter"] = {"dur": 14, "fade": true}
+    return __put(g)

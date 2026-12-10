@@ -1,6 +1,6 @@
 [package]
 name = "tempus"
-version = "1.9.4"
+version = "1.10.0"
 description = "编码动效工作室：人写代码，实时渲染成片"
 authors = ["小方工作室"]
 license = "MIT"

@@ -39,6 +39,7 @@ const BUILTINS = [
   'text_gradient', 'text_outline', 'pen', 'tint',
   'pulse', 'float', 'spin_forever', 'along',
   'number', 'table', 'code', 'footer', 'balance', 'space', 'light_theme', 'dark_theme',
+  'transition', 'caption', 'karaoke', 'chart', 'line_chart', 'photo', 'photo_at',
   'volume', 'music', 'sound', 'beats',
   'export', 'exportTo',
   /* 库里给出的常用字符串常量（不是关键字，直接写字符串也一样） */

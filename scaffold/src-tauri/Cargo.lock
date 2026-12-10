@@ -3921,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "tempus"
-version = "1.9.4"
+version = "1.10.0"
 dependencies = [
  "base64 0.22.1",
  "copper",

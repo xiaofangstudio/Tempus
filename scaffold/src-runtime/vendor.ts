@@ -595,7 +595,7 @@ export interface SceneLayer {
   src?: string; radius?: number; opacity?: number;
   from?: number; dur?: number;
   enter?: { delay?: number; dur?: number; dx?: number; dy?: number; scale?: number; fade?: boolean };
-  exit?: { dur?: number };
+  exit?: { dur?: number; dx?: number; dy?: number; scale?: number; wipe?: number; fade?: boolean };
   ease?: string;
   /* 2D 扩展 */
   thickness?: number; progress?: number; points?: string; color2?: string;
@@ -641,6 +641,9 @@ export interface SceneLayer {
   count?: { from?: number; to?: number; decimals?: number };
   /** 等宽字体（代码块用） */
   mono?: boolean;
+  /** 逐字亮起：chars 为已亮字数（可被 anim 驱动），hot 为亮色 */
+  chars?: number;
+  hot?: string;
   /* 3D 扩展 */
   objects?: SceneObject[];
   camera?: number; orbit?: number; pitch?: number; lookY?: number; fov?: number;
@@ -714,9 +717,17 @@ function sceneLayerStyle(layer: SceneLayer, frame: number, compDur: number, offX
 
   let opacity = sceneNum(layer.opacity, 1);
   if (layer.enter && enter.fade !== false) opacity *= p;
+  /* 退场：不只淡出，还能推走 / 缩走 / 擦走（页间转场用这一套） */
+  let eDx = 0, eDy = 0, eScale = 1, eWipe = 0;
   if (layer.exit) {
     const exitDur = Math.max(1, sceneNum(layer.exit.dur, 12));
-    opacity *= Math.max(0, Math.min(1, (from + dur - frame) / exitDur));
+    const q = Math.max(0, Math.min(1, (from + dur - frame) / exitDur));
+    if (layer.exit.fade !== false) opacity *= q;
+    const gone = 1 - q;
+    eDx = gone * sceneNum(layer.exit.dx, 0);
+    eDy = gone * sceneNum(layer.exit.dy, 0);
+    eScale = 1 - gone * (1 - sceneNum(layer.exit.scale, 1));
+    eWipe = gone * sceneNum(layer.exit.wipe, 0);
   }
 
   const dx = (1 - p) * sceneNum(enter.dx, 0);
@@ -755,12 +766,13 @@ function sceneLayerStyle(layer: SceneLayer, frame: number, compDur: number, offX
     left: sceneNum(layer.x, 0) + offX,
     top: sceneNum(layer.y, 0) + offY,
     opacity: opacity * aMul,
-    transform: `translate(-50%, -50%) translate(${dx + aDx}px, ${dy + aDy}px) scale(${sc * aScale}) rotate(${aRot}deg)`,
+    transform: `translate(-50%, -50%) translate(${dx + aDx + eDx}px, ${dy + aDy + eDy}px) scale(${sc * aScale * eScale}) rotate(${aRot}deg)`,
     willChange: 'opacity, transform',
     zIndex: z
   };
   if (layer.blend) base.mixBlendMode = layer.blend;
   if (layer.mask) base.clipPath = layer.mask;
+  else if (eWipe > 0) base.clipPath = `inset(0 ${Math.min(100, eWipe)}% 0 0)`;
   /* 沿路径运动：offset-path 走一遍，dist 0~100 由 anim 驱动 */
   if (layer.along) {
     base.offsetPath = `path("${layer.along}")`;
@@ -1142,6 +1154,15 @@ function sceneLayerNode(
       const startFrame = sceneNum(layer.from, 0) + sceneNum(layer.enter?.delay, 0);
       const shown = Math.floor(Math.max(0, frame - startFrame) / (fps || 30) * cps);
       txt = txt.slice(0, Math.max(0, shown));
+    }
+    /* 逐字亮起：前 n 个字用 hot 色，剩下的还是本色，字幕/歌词卡拉 OK 全靠它 */
+    const hot = (layer as any).hot as string | undefined;
+    if (hot) {
+      const n = Math.max(0, Math.min(txt.length, animValue(layer, 'chars', frame, sceneNum(layer.chars, 0))));
+      const cut = Math.round(n);
+      return createElement('div', { key: i, style },
+        createElement('span', { key: 'a', style: { color: hot } }, txt.slice(0, cut)),
+        createElement('span', { key: 'b' }, txt.slice(cut)));
     }
     return createElement('div', { key: i, style }, txt);
   }

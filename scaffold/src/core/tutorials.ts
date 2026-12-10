@@ -135,7 +135,7 @@ const TSX: Tutorial = {
 
 const COPPER: Tutorial = {
   title: '用 Copper 写动画',
-  subtitle: 'Copper 本来的语法：括号调用、str/list/fn/for；Tempus 只多一批函数，不添语法。',
+  subtitle: 'Copper 本来的语法：括号调用、str/list/fn/for；Tempus 只多一批函数，不添语法。23 节从最小脚本一直到整片。',
   sections: [
     {
       id: 'inside',
@@ -453,8 +453,165 @@ const COPPER: Tutorial = {
       ]
     },
     {
+      id: 'whole',
+      title: '18. 整片级：转场、字幕、图表、图片',
+      lines: [
+        'transition("push") 写在 page 之前，决定上一页整页怎么走：fade / push / back / up / zoom / wipe / cut，第二个参数是秒数。',
+        'caption("一句字幕") 贴底部安全区，写完自动把时间让给下一句；karaoke("这一句", 3) 是三秒内一个字一个字亮起来，亮色默认主题色。',
+        'chart([12, 26, 40, 58]) 柱状图按最大值自动归一、逐根长出来；line_chart([...]) 是同组数据连成折线。',
+        'photo("assets/a.png", 700, 400) 图片自己缓慢推近（Ken Burns），圆角裁剪不溢出；photo_at("assets/a.png", 300, 200, 420, 260) 是画中画，任意位置。',
+        '这些全都还是普通函数：能放进 for 批量生成，也能被自己的 fn 包起来。'
+      ],
+      code: [
+        'transition("push", 0.45)          /* 上一页整页向左推走 */',
+        'page("top", 3)',
+        'title("图表与字幕", "rise", 82)',
+        'chart([12, 26, 40, 58, 72, 95], 900, 300)',
+        'line_chart([3, 9, 6, 14, 11, 20], 760, 240)',
+        '',
+        'photo("assets/demo.png", 700, 400)',
+        'caption("图片在缓慢推近")',
+        'karaoke("这一句会一个字一个字亮起来", 3)'
+      ]
+    },
+    {
+      id: 'twod',
+      title: '19. 2D 能写什么：一张清单',
+      lines: [
+        '排版：page title subtitle note bullet rule space balance footer chapter at wait hold beats——一页多高的内容都能排开，不用手算坐标。',
+        '图元：box dot ring bar poly fill path polyline ellipse arc img video group——矢量、位图、视频、任意 SVG 路径都能进画面。',
+        '整块组件：cover slide card kpi quote chip steps table code number chart line_chart photo。',
+        '效果：glow edge shadow mask blend blur gradient_angle text_gradient text_outline pen tint pulse float spin_forever along。',
+        '背景：color theme grain grid_bg vignette dotfield dark_theme light_theme。',
+        '补间：key drift grow turn dim blur width height fontsize progress——任意属性、任意多段、可 loop。',
+        '关键：这些不是"支持的语法子集"，全是 fn。所以能 for 循环批量出层、能 if 分支换皮、能自己再包一层。'
+      ],
+      code: [
+        'page("top")',
+        'title("一张清单", "rise", 84)',
+        'row(32)',
+        'card("排版", "不用手算坐标", 380, 240)',
+        'card("图元", "矢量与位图都能进", 380, 240)',
+        'card("组件", "卡片、表格、代码块", 380, 240)',
+        'row_end()',
+        'ring(120, 8, 0.72)',
+        'progress(0.6)',
+        'along("M0,0 A200,200 0 0,1 400,0")',
+        'mask("inset(0 round 20px)")',
+        'text_gradient(120, "#4f7cff", "#a855f7")',
+        'pulse(1.2, 0.4)'
+      ]
+    },
+    {
+      id: 'threed',
+      title: '20. 3D 能写什么：一张清单',
+      lines: [
+        '舞台：stage() 开一个 three 层，它永远垫在 2D 下面；出来的东西和 2D 同画面叠加。',
+        '几何：cube ball solid("box|sphere|plane|cylinder|cone|torus|ring|tetra|octa|dodeca", 尺寸, 颜色, x, y, z)。',
+        '材质：mat(粗糙度, 金属度, 自发光色, 线框, 透明)——同一个几何换个材质就是完全另一种质感。',
+        '灯光：light("ambient|dir|point", 颜色, 强度, x, y, z)；相机 camera(距离, 环绕角, 俯仰角, 注视高度, 视角)。',
+        '粒子：particles(数量, 扩散, 尺寸, 颜色, 旋转速度)，位置由确定性哈希算，拖到任何一帧都一模一样。',
+        '旋转：spin(速率) 全局自转，spin_axis(x, y) 换轴；at_z 决定前后遮挡，所以能摆出真的纵深。'
+      ],
+      code: [
+        'stage(0)',
+        'cube(200, "#4f7cff", -260, 0, 0)',
+        'ball(120, "#a855f7", 260, 0, 0)',
+        'solid("torus", 180, "#22d3ee", 0, -140, -120)',
+        'mat(0.3, 0.6, "#000000", false, 1)',
+        'spin(0.4)',
+        'spin_axis(1, 0.6)',
+        'light("dir", "#ffffff", 1.5, 320, 460, 700)',
+        'light("point", "#4f7cff", 1.2, -300, -200, 500)',
+        'camera(900, 18, 10, 0, 45)',
+        'particles(700, 620, 4, "#8ab4ff", 0.2)'
+      ]
+    },
+    {
+      id: 'film',
+      title: '21. 从零到成片：一条能跑的短片',
+      lines: [
+        '下面这份是完整脚本，六幕、20 秒：封面 → 要点 → 数据 → 字幕 → 3D → 片尾，中间用四种转场接起来。',
+        '每一幕只做三件事：page 起头、chapter 打点、往里放内容；转场写在 page 前面。',
+        '抄下来把文字换掉，就是你的片子。'
+      ],
+      code: [
+        'import json',
+        'import "lib/tempus.co"',
+        '',
+        'scene(20)',
+        'color("#0b0e14")',
+        'theme("#4f7cff", "#a855f7")',
+        'grain(0.05)',
+        'vignette(0.5)',
+        '',
+        'transition("fade", 0.4)',
+        'page("center", 0)',
+        'chapter("封面")',
+        'cover("写起来更舒服", "转场、字幕、图表、图片，全是函数", "小方工作室")',
+        '',
+        'transition("push", 0.45)',
+        'page("top", 3)',
+        'chapter("要点")',
+        'list pts = ["整片转场 transition", "字幕 caption / karaoke", "图表 chart"]',
+        'slide("这一版补了什么", pts)',
+        'footer("小方工作室")',
+        '',
+        'transition("wipe", 0.5)',
+        'page("top", 8)',
+        'chapter("数据")',
+        'title("数字与图表", "rise", 82)',
+        'number(126595, "一个月写的层数", 1.4, 0, 96)',
+        'chart([12, 26, 40, 58, 72, 95], 900, 300)',
+        'line_chart([3, 9, 6, 14, 11, 20], 760, 240)',
+        'footer("小方工作室")',
+        '',
+        'transition("fade", 0.4)',
+        'page("center", 12.5)',
+        'chapter("字幕")',
+        'photo("assets/demo.png", 760, 420)',
+        'caption("图片在缓慢推近，字幕在底下走")',
+        'karaoke("这一句会一个字一个字亮起来", 3)',
+        'footer("小方工作室")',
+        '',
+        'transition("zoom", 0.5)',
+        'page("center", 16.5)',
+        'chapter("3D")',
+        'stage(0)',
+        'cube(200, "#4f7cff", -260)',
+        'ball(110, "#a855f7", 260)',
+        'spin(0.4)',
+        'light("dir", "#ffffff", 1.4)',
+        'particles(600, 520, 4, "#8ab4ff", 0.2)',
+        'title("3D 也还是函数", "rise", 76)',
+        '',
+        'transition("cut")',
+        'page("center", 19)',
+        'cover("End", "接下来轮到你了", "小方工作室")',
+        '',
+        'export()'
+      ]
+    },
+    {
+      id: 'assist',
+      title: '22. 让 AI 接着写（MCP）',
+      lines: [
+        'Tempus 自带 MCP，AI 连上来会先看到一份 Copper 写法指南（技能名 tempus-copper.md），里面是函数表、模板、坑。',
+        '对 AI 只要说清楚三件事：工程是 Copper 工程（main.co + lib/tempus.co）、要几幕几秒、要不要图表/字幕/3D。',
+        '写完让它 read_file 看 lib/tempus.co 里的函数签名再动手，比让它自由发挥稳得多。'
+      ],
+      code: [
+        /* 提问示例，直接抄进 AI 对话框 */
+        '用 Tempus 的 MCP 写一条 20 秒 Copper 短片：',
+        '六幕，封面 / 要点 / 数据 / 字幕 / 3D / 片尾，',
+        '数据幕用 number + chart，字幕幕用 karaoke，',
+        '转场分别用 push / wipe / fade / zoom。',
+        '先 read_skill tempus-copper.md，再 read_file lib/tempus.co。'
+      ]
+    },
+    {
       id: 'pitfall',
-      title: '18. 常见坑',
+      title: '23. 常见坑',
       lines: [
         '/** 是块注释，可以跨行；/* 是行注释，只到行尾。开头想写一大段说明，用 /**。',
         'import json 必须写在主脚本里，不要写进 lib/tempus.co。',
